@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const docsModulePath = path.resolve(import.meta.dirname, '../js/docs-store.js');
@@ -112,4 +112,32 @@ test('docs-store and media-store fail closed under strict mode when IndexedDB fa
   await assert.rejects(() => media.listLocalImages({ strict: true }), /IndexedDB/);
   await assert.rejects(() => media.replaceAllLocalImages([]), /IndexedDB/);
   await assert.rejects(() => media.pruneUnusedLocalImages(new Set()), /IndexedDB/);
+});
+
+test('guardrail: every IndexedDB store in js/ is registered and wired into backup, restore, and fail-closed GC', async () => {
+  const jsDir = path.resolve(import.meta.dirname, '../js');
+  const files = (await readdir(jsDir)).filter((f) => f.endsWith('.js')).sort();
+  const discoveredDbs = [];
+
+  for (const file of files) {
+    const src = await readFile(path.join(jsDir, file), 'utf8');
+    if (!src.includes('indexedDB.open')) continue;
+    const m = src.match(/const\s+DB_NAME\s*=\s*['"]([^'"]+)['"]/);
+    assert(m, `${file} calls indexedDB.open() without declaring const DB_NAME = '...'`);
+    discoveredDbs.push(m[1]);
+  }
+
+  // Any new IndexedDB store added in the future MUST be wired into exportBackup, importBackup,
+  // and image-reference GC (if it stores Markdown/content) before updating this list.
+  assert.deepEqual(
+    discoveredDbs.sort(),
+    ['mopai-docs-db', 'mopai-media-db'],
+    'Unregistered IndexedDB database detected! Wire it into full backup/restore and GC, then update this guardrail.'
+  );
+
+  const appSrc = await readFile(path.join(jsDir, 'app.js'), 'utf8');
+  assert.match(appSrc, /docsHelper\.listDocs\(\{\s*strict:\s*true\s*\}\)/, 'app.js must strictly read mopai-docs-db for backup and GC');
+  assert.match(appSrc, /mediaHelper\.listLocalImages\(\{\s*strict:\s*true\s*\}\)/, 'app.js must strictly read mopai-media-db for backup');
+  assert.match(appSrc, /docsHelper\.replaceAllDocs\(/, 'app.js importBackup must restore mopai-docs-db');
+  assert.match(appSrc, /mediaHelper\.replaceAllLocalImages\(/, 'app.js importBackup must restore mopai-media-db');
 });

@@ -11,3 +11,16 @@ Issues live as GitHub issues on `ye4wzp/mopai-markdown`, driven through the `gh`
 ### Domain docs
 
 Single-context: one `CONTEXT.md` and one `docs/adr/` at the repo root, both created lazily. See `docs/agents/domain.md`.
+
+## Data safety & storage invariants
+
+MoPai persists user data across **three** browser stores:
+1. `localStorage` (`md-converter-*`): active draft mirror, history snapshots, settings, cloud upload records.
+2. IndexedDB `mopai-docs-db` (`js/docs-store.js`): multi-document drafts.
+3. IndexedDB `mopai-media-db` (`js/media-store.js`): local compressed images (`img:<id>`).
+
+Whenever adding/migrating any persistent store, or modifying backup, restore, export, history deletion, or media cleanup:
+- **Full-surface backup & restore**: `exportBackup` / `importBackup` in `js/app.js` MUST include every persistent store (flushing debounced writes before export, halting autosave races during import, and staying backward-compatible with legacy v1–v3 backups without wiping existing IndexedDB data).
+- **Full-surface reference GC**: Image reference collection (`collectUsedImageIdsSafe`) MUST scan the active editor, `md-converter-draft`, `md-converter-history`, AND every document in `mopai-docs-db` (`listDocs({ strict: true })`).
+- **Fail-closed on read error**: Never prune or delete images if any reference source fails to load; abort cleanup and alert instead of falling back to an empty set.
+- **Automated guardrails**: Register any new IndexedDB store and update regression tests in `tests/backup-and-media-gc.test.mjs` and `tests/publish-html.test.mjs` (`npm test` enforces IndexedDB coverage).
