@@ -103,6 +103,29 @@
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  function normalizeDocRecord(record, fallbackNow = Date.now()) {
+    const content = String(record?.content || '');
+    const id = (typeof record?.id === 'string' && record.id.trim())
+      ? record.id.trim()
+      : ('doc-' + fallbackNow + '-' + Math.random().toString(36).slice(2, 7));
+    const createdAt = Number.isFinite(Number(record?.createdAt)) && Number(record.createdAt) > 0
+      ? Number(record.createdAt)
+      : fallbackNow;
+    const updatedAt = Number.isFinite(Number(record?.updatedAt)) && Number(record.updatedAt) > 0
+      ? Number(record.updatedAt)
+      : createdAt;
+    return {
+      id,
+      title: deriveTitle(content),
+      excerpt: deriveExcerpt(content),
+      content,
+      theme: (typeof record?.theme === 'string' && record.theme.trim()) ? record.theme.trim() : 'default',
+      wordCount: countWords(content),
+      createdAt,
+      updatedAt,
+    };
+  }
+
   // ─── IndexedDB 持久化（支持不可用时静默回退到内存列表） ───
   let dbPromise = null;
   let memoryFallback = null;
@@ -121,40 +144,43 @@
           }
         };
         req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        req.onerror = () => { dbPromise = null; resolve(null); };
       } catch {
+        dbPromise = null;
         resolve(null);
       }
     });
     return dbPromise;
   }
 
-  async function listDocs() {
+  async function listDocs(options = {}) {
+    const strict = Boolean(options && options.strict);
+    if (typeof indexedDB === 'undefined') {
+      return filterAndSortDocs(memoryFallback || []);
+    }
     const db = await openDb();
-    if (!db) return filterAndSortDocs(memoryFallback || []);
-    return new Promise((resolve) => {
+    if (!db) {
+      if (strict) throw new Error('无法打开多文档草稿库 (IndexedDB)');
+      return filterAndSortDocs(memoryFallback || []);
+    }
+    return new Promise((resolve, reject) => {
       try {
         const tx = db.transaction(STORE_NAME, 'readonly');
         const req = tx.objectStore(STORE_NAME).getAll();
         req.onsuccess = () => resolve(filterAndSortDocs(req.result || []));
-        req.onerror = () => resolve([]);
-      } catch {
-        resolve([]);
+        req.onerror = () => {
+          if (strict) reject(req.error || new Error('读取多文档草稿库失败'));
+          else resolve([]);
+        };
+      } catch (err) {
+        if (strict) reject(err);
+        else resolve([]);
       }
     });
   }
 
   async function saveDoc(record) {
-    const clean = {
-      id: record.id,
-      title: deriveTitle(record.content),
-      excerpt: deriveExcerpt(record.content),
-      content: String(record.content || ''),
-      theme: record.theme || 'default',
-      wordCount: countWords(record.content),
-      createdAt: record.createdAt || Date.now(),
-      updatedAt: record.updatedAt || Date.now(),
-    };
+    const clean = normalizeDocRecord(record);
     const db = await openDb();
     if (!db) {
       memoryFallback = (memoryFallback || []).filter((d) => d.id !== clean.id);
@@ -169,6 +195,46 @@
         tx.onerror = () => resolve(clean);
       } catch {
         resolve(clean);
+      }
+    });
+  }
+
+  async function replaceAllDocs(docs) {
+    if (!Array.isArray(docs)) {
+      throw new TypeError('docs 必须是数组');
+    }
+    const now = Date.now();
+    const byId = new Map();
+    for (const raw of docs) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = normalizeDocRecord(raw, now);
+      const prev = byId.get(item.id);
+      if (!prev || item.updatedAt >= prev.updatedAt) {
+        byId.set(item.id, item);
+      }
+    }
+    const normalized = filterAndSortDocs([...byId.values()]);
+    if (typeof indexedDB === 'undefined') {
+      memoryFallback = normalized.slice();
+      return normalized;
+    }
+    const db = await openDb();
+    if (!db) {
+      throw new Error('无法打开多文档草稿库 (IndexedDB)');
+    }
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        store.clear();
+        for (const item of normalized) {
+          store.put(item);
+        }
+        tx.oncomplete = () => resolve(normalized);
+        tx.onerror = () => reject(tx.error || new Error('写入多文档草稿库失败'));
+        tx.onabort = () => reject(tx.error || new Error('写入多文档草稿库事务中止'));
+      } catch (err) {
+        reject(err);
       }
     });
   }
@@ -196,10 +262,12 @@
     deriveExcerpt,
     countWords,
     createDocRecord,
+    normalizeDocRecord,
     filterAndSortDocs,
     formatRelativeTime,
     listDocs,
     saveDoc,
+    replaceAllDocs,
     deleteDoc,
   };
 });

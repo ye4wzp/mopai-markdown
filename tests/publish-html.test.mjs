@@ -1001,6 +1001,310 @@ async function main() {
     assert(wu.docCount >= 2, `Expected >=2 docs in IndexedDB drafts after creating new doc, got ${wu.docCount}`);
     assert.equal(wu.switchedBackOk, true, 'Switching back to previous doc should restore its exact Markdown content');
 
+    // Verify data-safety fixes:
+    // 1) Multi-doc image references survive both "清理未使用" and "删除历史记录"
+    // 2) Fail-safe aborts cleanup when docs DB fails to read
+    // 3) Full v4 JSON backup exports & restores IndexedDB docs + local images across real page reload (while stripping secrets by default)
+    // 4) Legacy v3 JSON backup preserves existing IndexedDB docs & local images across real reload
+    const backupAndGcPrep = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (async () => {
+          const PNG_A = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+          const PNG_B = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+          const PNG_ORPHAN = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+          const docAContent = '# 活跃文稿 A\\n\\n正文图 A：![图A](img:img_doc_a_1)';
+          const docBContent = '# 后台草稿 B\\n\\n仅在草稿 B 中引用的图片：![图B](img:img_doc_b_2)';
+          const histContent = '# 历史记录快照\\n\\n仅历史引用：![历史图](img:img_hist_only_3)';
+
+          // Seed IndexedDB docs & local images cleanly
+          await window.MoPaiDocs.replaceAllDocs([
+            { id: 'doc-a', content: docAContent, theme: 'default', createdAt: 1000, updatedAt: 2000 },
+            { id: 'doc-b', content: docBContent, theme: 'amber', createdAt: 1000, updatedAt: 1500 },
+          ]);
+          await window.MoPaiMedia.replaceAllLocalImages([
+            { id: 'img_doc_a_1', name: 'doc-a.png', mime: 'image/png', dataUrl: PNG_A, createdAt: 1000 },
+            { id: 'img_doc_b_2', name: 'doc-b.png', mime: 'image/png', dataUrl: PNG_B, createdAt: 2000 },
+            { id: 'img_hist_only_3', name: 'hist.png', mime: 'image/png', dataUrl: PNG_ORPHAN, createdAt: 3000 },
+            { id: 'img_orphan_4', name: 'orphan.png', mime: 'image/png', dataUrl: PNG_ORPHAN, createdAt: 4000 },
+          ]);
+          localStorage.setItem('md-converter-active-doc-id', 'doc-a');
+          localStorage.setItem('md-converter-draft', docAContent);
+          localStorage.setItem('md-converter-history', JSON.stringify([
+            { id: 9001, title: '历史记录快照', content: histContent, theme: 'default', time: '2026/12/01 00:00', preview: histContent.slice(0, 60) },
+          ]));
+          localStorage.setItem('md-converter-ai-config', JSON.stringify({
+            provider: 'openai',
+            keys: { openai: 'sk-super-secret-test-key' },
+            models: {},
+            baseUrl: '',
+            customModel: '',
+          }));
+          return true;
+        })()
+      `,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    assert(!backupAndGcPrep.exceptionDetails, `backupAndGcPrep failed: ${JSON.stringify(backupAndGcPrep.exceptionDetails)}`);
+
+    // Reload so Vue app boots cleanly with seeded docs, images, and history
+    const reloadAfterSeed = cdp.onceEvent('Page.loadEventFired');
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await reloadAfterSeed;
+    await new Promise(r => setTimeout(r, 350));
+
+    const gcAndExportResult = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (async () => {
+          const PNG_ORPHAN = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+          const alerts = [];
+          window.alert = (msg) => alerts.push(String(msg));
+
+          // 1. Open media manager and click "清理未使用" while staying on Doc A
+          Array.from(document.querySelectorAll('.toolbar-btn, .header-btn, button')).find(b => b.textContent.includes('图库') || b.getAttribute('title')?.includes('图库')).click();
+          await new Promise(r => setTimeout(r, 150));
+          const cleanupBtn = Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('清理未使用'));
+          cleanupBtn.click();
+          await new Promise(r => setTimeout(r, 250));
+          const afterCleanupIds = (await window.MoPaiMedia.listLocalImages({ strict: true })).map(r => r.id).sort();
+
+          // Close media modal
+          document.querySelector('.modal-overlay .close-btn')?.click();
+          await new Promise(r => setTimeout(r, 80));
+
+          // 2. Open history modal and delete the single history item -> triggers pruneImageStore()
+          document.querySelector('button[title="历史记录"]').click();
+          await new Promise(r => setTimeout(r, 120));
+          document.querySelector('.history-item .history-item-delete').click();
+          await new Promise(r => setTimeout(r, 300));
+          const afterDeleteHistoryIds = (await window.MoPaiMedia.listLocalImages({ strict: true })).map(r => r.id).sort();
+
+          // Close history modal
+          document.querySelector('.modal-overlay .close-btn')?.click();
+          await new Promise(r => setTimeout(r, 80));
+
+          // 3. Fail-safe test: simulate docs DB failure during cleanup -> must abort and NOT delete img_failsafe_5
+          await window.MoPaiMedia.putLocalImage({
+            id: 'img_failsafe_5',
+            name: 'failsafe.png',
+            mime: 'image/png',
+            dataUrl: PNG_ORPHAN,
+            createdAt: 5000,
+          });
+          const origListDocs = window.MoPaiDocs.listDocs;
+          window.MoPaiDocs.listDocs = async (opts) => {
+            if (opts && opts.strict) throw new Error('Simulated IDB outage');
+            return origListDocs(opts);
+          };
+          Array.from(document.querySelectorAll('.toolbar-btn, .header-btn, button')).find(b => b.textContent.includes('图库') || b.getAttribute('title')?.includes('图库')).click();
+          await new Promise(r => setTimeout(r, 120));
+          Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('清理未使用')).click();
+          await new Promise(r => setTimeout(r, 200));
+          window.MoPaiDocs.listDocs = origListDocs;
+          const afterFailSafeIds = (await window.MoPaiMedia.listLocalImages({ strict: true })).map(r => r.id).sort();
+          // Clean up the failsafe test image cleanly now that listDocs works again
+          Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('清理未使用')).click();
+          await new Promise(r => setTimeout(r, 200));
+          document.querySelector('.modal-overlay .close-btn')?.click();
+          await new Promise(r => setTimeout(r, 80));
+
+          // 4. Export full v4 backup by capturing the Blob passed to URL.createObjectURL
+          let exportedBlob = null;
+          const origCreateObjectURL = URL.createObjectURL.bind(URL);
+          const origAnchorClick = HTMLAnchorElement.prototype.click;
+          URL.createObjectURL = (blob) => {
+            exportedBlob = blob;
+            return origCreateObjectURL(blob);
+          };
+          HTMLAnchorElement.prototype.click = function () {};
+
+          Array.from(document.querySelectorAll('.header-btn')).find(b => b.textContent.includes('设置')).click();
+          await new Promise(r => setTimeout(r, 100));
+          Array.from(document.querySelectorAll('.settings-panel button')).find(b => b.textContent.includes('导出备份')).click();
+          await new Promise(r => setTimeout(r, 300));
+
+          URL.createObjectURL = origCreateObjectURL;
+          HTMLAnchorElement.prototype.click = origAnchorClick;
+
+          const exportedText = exportedBlob ? await exportedBlob.text() : '';
+          const exportedJson = exportedText ? JSON.parse(exportedText) : null;
+
+          // 5. Wipe current browser storage & IndexedDB with dirty data to simulate migrating to a new device
+          localStorage.clear();
+          localStorage.setItem('md-converter-draft', '# 另一台设备的旧脏草稿');
+          localStorage.setItem('md-converter-active-doc-id', 'dirty-doc');
+          await window.MoPaiDocs.replaceAllDocs([
+            { id: 'dirty-doc', content: '# 另一台设备的旧脏草稿', theme: 'default', createdAt: 9999, updatedAt: 9999 },
+          ]);
+          await window.MoPaiMedia.replaceAllLocalImages([]);
+
+          // Store exported text on window for next import step
+          window.__TEST_EXPORTED_V4__ = exportedText;
+
+          return {
+            afterCleanupIds,
+            afterDeleteHistoryIds,
+            afterFailSafeIds,
+            failSafeAlertCount: alerts.length,
+            exportedVersion: exportedJson?.version,
+            exportedDocsCount: exportedJson?.indexedDB?.docs?.length,
+            exportedMediaIds: (exportedJson?.indexedDB?.media || []).map(m => m.id).sort(),
+            exportedAiKeys: JSON.parse(exportedJson?.data?.['md-converter-ai-config'] || '{}').keys,
+          };
+        })()
+      `,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+
+    assert(!gcAndExportResult.exceptionDetails, `gcAndExportResult failed: ${JSON.stringify(gcAndExportResult.exceptionDetails)}`);
+    const gc = gcAndExportResult.result.value;
+    assert.deepEqual(
+      gc.afterCleanupIds,
+      ['img_doc_a_1', 'img_doc_b_2', 'img_hist_only_3'],
+      'Cleaning unused images must preserve inactive Doc B image and history image while removing orphan'
+    );
+    assert.deepEqual(
+      gc.afterDeleteHistoryIds,
+      ['img_doc_a_1', 'img_doc_b_2'],
+      'Deleting history must remove history-only image while preserving inactive Doc B image'
+    );
+    assert(
+      gc.afterFailSafeIds.includes('img_failsafe_5'),
+      'Fail-safe must abort pruning and preserve images when docs DB cannot be read'
+    );
+    assert(gc.failSafeAlertCount >= 1, 'Fail-safe abort should alert the user');
+    assert.equal(gc.exportedVersion, 4, 'Full backup should export version 4 format');
+    assert.equal(gc.exportedDocsCount, 2, 'Full backup should include both multi-doc drafts');
+    assert.deepEqual(gc.exportedMediaIds, ['img_doc_a_1', 'img_doc_b_2'], 'Full backup should include all IndexedDB local images');
+    assert.deepEqual(gc.exportedAiKeys, {}, 'Full backup must strip API keys by default');
+
+    // 6. Trigger importBackup with the exported v4 JSON file and wait for the real page reload
+    const reloadAfterV4Import = cdp.onceEvent('Page.loadEventFired');
+    const triggerV4Import = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (() => {
+          window.confirm = () => true;
+          const input = document.querySelector('.settings-panel input[type="file"]');
+          const file = new File([window.__TEST_EXPORTED_V4__], 'mopai-backup-v4.json', { type: 'application/json' });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          input.files = dt.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          return true;
+        })()
+      `,
+      returnByValue: true,
+    });
+    assert(!triggerV4Import.exceptionDetails, `triggerV4Import failed: ${JSON.stringify(triggerV4Import.exceptionDetails)}`);
+    await reloadAfterV4Import;
+    await new Promise(r => setTimeout(r, 400));
+
+    // Verify full restore after real reload: both docs + both images + Doc B preview renders data URL image
+    const afterV4RestoreResult = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (async () => {
+          const docs = await window.MoPaiDocs.listDocs({ strict: true });
+          const media = await window.MoPaiMedia.listLocalImages({ strict: true });
+          const docAEditor = document.querySelector('.editor-textarea').value;
+          const docAPreviewImgSrc = document.querySelector('#preview-content img')?.getAttribute('src') || '';
+
+          // Switch to Doc B via the multi-doc modal and verify Doc B image renders
+          document.querySelector('.doc-switcher-btn').click();
+          await new Promise(r => setTimeout(r, 150));
+          const docBItem = Array.from(document.querySelectorAll('.doc-item')).find(el => el.textContent.includes('后台草稿 B'));
+          if (docBItem) docBItem.click();
+          await new Promise(r => setTimeout(r, 350));
+          const docBEditor = document.querySelector('.editor-textarea').value;
+          const docBPreviewImgSrc = document.querySelector('#preview-content img')?.getAttribute('src') || '';
+
+          return {
+            docIds: docs.map(d => d.id).sort(),
+            mediaIds: media.map(m => m.id).sort(),
+            docAHasTitle: docAEditor.includes('活跃文稿 A'),
+            docAPreviewHasDataUrl: docAPreviewImgSrc.startsWith('data:image/png;base64,'),
+            docBHasTitle: docBEditor.includes('后台草稿 B'),
+            docBPreviewHasDataUrl: docBPreviewImgSrc.startsWith('data:image/png;base64,'),
+          };
+        })()
+      `,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+
+    assert(!afterV4RestoreResult.exceptionDetails, `afterV4RestoreResult failed: ${JSON.stringify(afterV4RestoreResult.exceptionDetails)}`);
+    const v4 = afterV4RestoreResult.result.value;
+    assert.deepEqual(v4.docIds, ['doc-a', 'doc-b'], 'v4 import must restore all multi-doc drafts in IndexedDB');
+    assert.deepEqual(v4.mediaIds, ['img_doc_a_1', 'img_doc_b_2'], 'v4 import must restore all local images in IndexedDB');
+    assert.equal(v4.docAHasTitle, true, 'v4 import must restore active Doc A content');
+    assert.equal(v4.docAPreviewHasDataUrl, true, 'v4 import must render Doc A local image after reload');
+    assert.equal(v4.docBHasTitle, true, 'Switching to restored Doc B must load its exact content');
+    assert.equal(v4.docBPreviewHasDataUrl, true, 'Switching to restored Doc B must render its IndexedDB local image');
+
+    // 7. Verify legacy v3 backup import preserves existing IndexedDB multi-doc drafts & local images
+    const reloadAfterV3Import = cdp.onceEvent('Page.loadEventFired');
+    const triggerV3Import = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (() => {
+          window.confirm = () => true;
+          Array.from(document.querySelectorAll('.header-btn')).find(b => b.textContent.includes('设置')).click();
+          const legacyPayload = JSON.stringify({
+            __mopai_backup: true,
+            version: 3,
+            includesSecrets: false,
+            exportedAt: '2026-11-20T00:00:00.000Z',
+            data: {
+              'md-converter-draft': '# 旧版 V3 备份文稿\\n\\n来自单文档时代',
+              'md-converter-theme': 'forest',
+            },
+          });
+          setTimeout(() => {
+            const input = document.querySelector('.settings-panel input[type="file"]');
+            const file = new File([legacyPayload], 'mopai-backup-v3.json', { type: 'application/json' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            input.files = dt.files;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          }, 80);
+          return true;
+        })()
+      `,
+      returnByValue: true,
+    });
+    assert(!triggerV3Import.exceptionDetails, `triggerV3Import failed: ${JSON.stringify(triggerV3Import.exceptionDetails)}`);
+    await reloadAfterV3Import;
+    await new Promise(r => setTimeout(r, 400));
+
+    const afterV3RestoreResult = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (async () => {
+          const docs = await window.MoPaiDocs.listDocs({ strict: true });
+          const media = await window.MoPaiMedia.listLocalImages({ strict: true });
+          const editorVal = document.querySelector('.editor-textarea').value;
+          return {
+            editorHasLegacyV3: editorVal.includes('旧版 V3 备份文稿'),
+            themeIsForest: localStorage.getItem('md-converter-theme') === 'forest',
+            preservedDocA: docs.some(d => d.id === 'doc-a' && d.content.includes('活跃文稿 A')),
+            preservedDocB: docs.some(d => d.id === 'doc-b' && d.content.includes('后台草稿 B')),
+            docsCount: docs.length,
+            mediaIds: media.map(m => m.id).sort(),
+          };
+        })()
+      `,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+
+    assert(!afterV3RestoreResult.exceptionDetails, `afterV3RestoreResult failed: ${JSON.stringify(afterV3RestoreResult.exceptionDetails)}`);
+    const v3 = afterV3RestoreResult.result.value;
+    assert.equal(v3.editorHasLegacyV3, true, 'Legacy v3 import should restore its draft into editor');
+    assert.equal(v3.themeIsForest, true, 'Legacy v3 import should restore settings');
+    assert.equal(v3.preservedDocA, true, 'Legacy v3 import must NOT wipe existing multi-doc Doc A');
+    assert.equal(v3.preservedDocB, true, 'Legacy v3 import must NOT wipe existing multi-doc Doc B');
+    assert(v3.docsCount >= 3, `Legacy v3 import should add v3 draft alongside existing docs, got ${v3.docsCount}`);
+    assert.deepEqual(v3.mediaIds, ['img_doc_a_1', 'img_doc_b_2'], 'Legacy v3 import must NOT wipe existing IndexedDB local images');
+
     cdp.close();
   } finally {
     chrome.kill('SIGTERM');

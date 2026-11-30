@@ -211,20 +211,128 @@
     });
   }
 
-  async function listLocalImages() {
+  const IMAGE_PLACEHOLDER_RE = /img:([a-z0-9_]+)/g;
+
+  function extractImageIds(text) {
+    const ids = new Set();
+    if (!text) return ids;
+    for (const m of String(text).matchAll(IMAGE_PLACEHOLDER_RE)) {
+      if (m[1]) ids.add(m[1]);
+    }
+    return ids;
+  }
+
+  function collectUsedImageIds({ texts = [], docs = [], history = [] } = {}) {
+    const used = new Set();
+    const addFrom = (text) => {
+      if (!text) return;
+      for (const m of String(text).matchAll(IMAGE_PLACEHOLDER_RE)) {
+        if (m[1]) used.add(m[1]);
+      }
+    };
+    if (Array.isArray(texts)) texts.forEach(addFrom);
+    if (Array.isArray(docs)) docs.forEach((doc) => addFrom(doc && doc.content));
+    if (Array.isArray(history)) history.forEach((item) => addFrom(item && item.content));
+    return used;
+  }
+
+  function normalizeLocalImageRecord(record, fallbackNow = Date.now()) {
+    if (!record || typeof record !== 'object') return null;
+    const id = typeof record.id === 'string' ? record.id.trim() : '';
+    const dataUrl = typeof record.dataUrl === 'string' ? record.dataUrl : '';
+    if (!id || !/^data:(?:image\/[a-zA-Z0-9.+_-]+|application\/octet-stream);/i.test(dataUrl)) {
+      return null;
+    }
+    const mimeMatch = dataUrl.match(/^data:([^;]+);/i);
+    const mime = (typeof record.mime === 'string' && record.mime.trim())
+      ? record.mime.trim()
+      : (mimeMatch ? mimeMatch[1] : 'image/png');
+    const size = Number.isFinite(Number(record.size)) && Number(record.size) > 0
+      ? Number(record.size)
+      : estimateDataUrlBytes(dataUrl);
+    const createdAt = Number.isFinite(Number(record.createdAt)) && Number(record.createdAt) > 0
+      ? Number(record.createdAt)
+      : fallbackNow;
+    return {
+      id,
+      name: (typeof record.name === 'string' && record.name.trim()) ? record.name.trim() : '图片',
+      mime,
+      dataUrl,
+      size,
+      createdAt,
+    };
+  }
+
+  async function listLocalImages(options = {}) {
+    const strict = Boolean(options && options.strict);
+    if (!hasIndexedDB()) {
+      return [...memoryFallback.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    }
     const db = await openDb();
     if (!db) {
-      return [...memoryFallback.values()].sort((a, b) => b.createdAt - a.createdAt);
+      if (strict) throw new Error('无法打开本地图库 (IndexedDB)');
+      return [...memoryFallback.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     }
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).getAll();
-      req.onsuccess = () => {
-        const rows = (req.result || []).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        rows.forEach((r) => memoryFallback.set(r.id, r));
-        resolve(rows);
-      };
-      req.onerror = () => resolve([...memoryFallback.values()]);
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).getAll();
+        req.onsuccess = () => {
+          const rows = (req.result || []).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          memoryFallback.clear();
+          rows.forEach((r) => memoryFallback.set(r.id, r));
+          resolve(rows);
+        };
+        req.onerror = () => {
+          if (strict) reject(req.error || new Error('读取本地图库失败'));
+          else resolve([...memoryFallback.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+        };
+      } catch (err) {
+        if (strict) reject(err);
+        else resolve([...memoryFallback.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+      }
+    });
+  }
+
+  async function replaceAllLocalImages(records) {
+    if (!Array.isArray(records)) {
+      throw new TypeError('records 必须是数组');
+    }
+    const now = Date.now();
+    const byId = new Map();
+    for (const raw of records) {
+      const item = normalizeLocalImageRecord(raw, now);
+      if (!item) continue;
+      byId.set(item.id, item);
+    }
+    const normalized = [...byId.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    if (!hasIndexedDB()) {
+      memoryFallback.clear();
+      normalized.forEach((item) => memoryFallback.set(item.id, item));
+      return normalized;
+    }
+    const db = await openDb();
+    if (!db) {
+      throw new Error('无法打开本地图库 (IndexedDB)');
+    }
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        store.clear();
+        for (const item of normalized) {
+          store.put(item);
+        }
+        tx.oncomplete = () => {
+          memoryFallback.clear();
+          normalized.forEach((item) => memoryFallback.set(item.id, item));
+          resolve(normalized);
+        };
+        tx.onerror = () => reject(tx.error || new Error('写入本地图库失败'));
+        tx.onabort = () => reject(tx.error || new Error('写入本地图库事务中止'));
+      } catch (err) {
+        reject(err);
+      }
     });
   }
 
@@ -241,7 +349,10 @@
   }
 
   async function pruneUnusedLocalImages(usedIds) {
-    const rows = await listLocalImages();
+    if (!(usedIds instanceof Set)) {
+      throw new TypeError('usedIds 必须是 Set');
+    }
+    const rows = await listLocalImages({ strict: true });
     let removed = 0;
     let freedBytes = 0;
     for (const row of rows) {
@@ -498,8 +609,12 @@
     buildGithubUrl,
     formatBytes,
     estimateDataUrlBytes,
+    extractImageIds,
+    collectUsedImageIds,
+    normalizeLocalImageRecord,
     putLocalImage,
     listLocalImages,
+    replaceAllLocalImages,
     deleteLocalImage,
     pruneUnusedLocalImages,
     migrateFromLegacyLocalStorage,

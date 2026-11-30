@@ -38,7 +38,7 @@
           crossorigin="anonymous"></script>
   
   <!-- 样式 -->
-  <link rel="stylesheet" href="css/styles.css?v=20261127i">
+  <link rel="stylesheet" href="css/styles.css?v=20261201a">
   
   <!-- Favicon（与品牌 Logo 统一的矢量钢笔尖图标） -->
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%231b2238'/><stop offset='1' stop-color='%233955d9'/></linearGradient></defs><rect width='32' height='32' rx='8' fill='url(%23g)'/><g transform='translate(4 4)' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3 17.5 11.5 15 17.5H9L6.5 11.5 12 3z'/><path d='M12 3v8'/><circle cx='12' cy='11.5' r='1.4' fill='white' stroke='none'/><path d='M8.5 20.5h7'/></g></svg>">
@@ -367,12 +367,13 @@
     <span v-else-if="copyTarget === 'export-xhs-zip'">已打包导出小红书卡片 ZIP</span>
     <span v-else-if="copyTarget === 'exporting-xhs'">正在渲染高清知识卡片...</span>
     <span v-else-if="copyTarget === 'export-docx'">已导出 Word 文档</span>
-    <span v-else-if="copyTarget === 'export-backup'">已导出数据备份</span>
+    <span v-else-if="copyTarget === 'export-backup'">{{ backupToastText || '已导出全量数据备份' }}</span>
     <span v-else-if="copyTarget === 'exporting-image'">正在生成长图...</span>
     <span v-else-if="copyTarget === 'loading-lib'">正在加载导出引擎...</span>
     <span v-else-if="copyTarget === 'image'">图片已插入</span>
     <span v-else-if="copyTarget === 'image-local-fallback'">云图床未就绪或上传失败，已存入 IndexedDB 本地图库</span>
     <span v-else-if="copyTarget === 'media-pruned'">已清理未使用的本地图片</span>
+    <span v-else-if="copyTarget === 'media-clean-none'">没有可清理的未使用图片</span>
     <span v-else-if="copyTarget === 'storage-full'">本地存储空间已满，建议清理旧历史或改用图床</span>
     <span v-else-if="copyTarget === 'uploading'">正在上传到图床...</span>
     <span v-else-if="copyTarget === 'injected'">已载入外部草稿（本标签页独立保存）</span>
@@ -1024,7 +1025,7 @@
           <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#mp-i-database"/></svg>
           数据备份
         </div>
-        <div class="toggle-row-desc" style="margin-bottom:8px;">把本地数据（草稿、历史、图床记录、设置）导出为 JSON 文件；换设备或清缓存前先备份，导入即可还原。</div>
+        <div class="toggle-row-desc" style="margin-bottom:8px;">把全部本地数据（多文档草稿箱、本地图库、历史记录、图床记录、设置）导出为 JSON 文件；换设备或清缓存前先备份，导入即可完整还原。</div>
         <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-secondary);margin-bottom:8px;cursor:pointer;">
           <input type="checkbox" v-model="backupIncludeSecrets">
           <span>包含 API Key / 图床 Token（分享给他人时请勿勾选）</span>
@@ -1774,15 +1775,15 @@
 </div>
 
 <!-- 主题 + 模板 + 媒体库 + 小红书卡片 + 去 AI 味引擎 + 多文档草稿箱 + 应用 -->
-<script src="js/themes.js?v=20261127i"></script>
-<script src="js/ai-client.js?v=20261127i"></script>
-<script src="js/humanizer.js?v=20261127i"></script>
-<script src="js/docs-store.js?v=20261127i"></script>
-<script src="js/templates.js?v=20261127i"></script>
-<script src="js/media-store.js?v=20261127i"></script>
-<script src="js/xhs-cards.js?v=20261127i"></script>
-<script src="js/publish-utils.js?v=20261127i"></script>
-<script src="js/app.js?v=20261127i"></script>
+<script src="js/themes.js?v=20261201a"></script>
+<script src="js/ai-client.js?v=20261201a"></script>
+<script src="js/humanizer.js?v=20261201a"></script>
+<script src="js/docs-store.js?v=20261201a"></script>
+<script src="js/templates.js?v=20261201a"></script>
+<script src="js/media-store.js?v=20261201a"></script>
+<script src="js/xhs-cards.js?v=20261201a"></script>
+<script src="js/publish-utils.js?v=20261201a"></script>
+<script src="js/app.js?v=20261201a"></script>
 
 <!-- PWA Service Worker -->
 <script>

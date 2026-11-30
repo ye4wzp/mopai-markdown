@@ -131,6 +131,8 @@ const app = createApp({
     const uploadingImage = ref(false);
     const isDragging = ref(false);
     const backupIncludeSecrets = ref(false);
+    const backupToastText = ref('');
+    let isRestoringBackup = false;
 
     // ─── 多图床聚合 + IndexedDB 本地图库状态 ───
     const mediaHelper = window.MoPaiMedia;
@@ -379,26 +381,55 @@ const app = createApp({
         return saved ? new Map(JSON.parse(saved)) : new Map();
       } catch { return new Map(); }
     })();
-    function collectUsedImageIds() {
+    async function collectUsedImageIdsSafe() {
+      const texts = [markdownText.value];
+      try { texts.push(localStorage.getItem('md-converter-draft') || ''); } catch {}
+      try {
+        if (draftStore !== localStorage) texts.push(draftStore.getItem('md-converter-draft') || '');
+      } catch {}
+      const history = lsReadJSON('md-converter-history', []);
+      let allDocs = Array.isArray(docsList.value) ? docsList.value.slice() : [];
+      if (docsHelper) {
+        // 严格读取 IndexedDB 全量草稿；读取失败时抛错，由调用方中止清理，避免误删其他草稿的图片
+        const dbDocs = await docsHelper.listDocs({ strict: true });
+        allDocs = allDocs.concat(dbDocs);
+      }
+      if (mediaHelper && typeof mediaHelper.collectUsedImageIds === 'function') {
+        return mediaHelper.collectUsedImageIds({ texts, docs: allDocs, history });
+      }
       const used = new Set();
       const collect = (text) => {
         if (!text) return;
         for (const m of String(text).matchAll(/img:([a-z0-9_]+)/g)) used.add(m[1]);
       };
-      collect(markdownText.value);
-      try { collect(localStorage.getItem('md-converter-draft')); } catch {}
-      lsReadJSON('md-converter-history', []).forEach(item => collect(item.content));
+      texts.forEach(collect);
+      allDocs.forEach((doc) => collect(doc && doc.content));
+      history.forEach((item) => collect(item && item.content));
       return used;
     }
+    let pruneQueue = Promise.resolve();
     function pruneImageStore() {
-      if (imageStore.size === 0) return;
-      const used = collectUsedImageIds();
-      for (const id of Array.from(imageStore.keys())) {
-        if (!used.has(id)) imageStore.delete(id);
-      }
-      if (mediaHelper) {
-        mediaHelper.pruneUnusedLocalImages(used).then(() => refreshLocalImages()).catch(() => {});
-      }
+      pruneQueue = pruneQueue.then(async () => {
+        if (isRestoringBackup) return;
+        if (imageStore.size === 0 && (!localImages.value || localImages.value.length === 0)) return;
+        let used;
+        try {
+          used = await collectUsedImageIdsSafe();
+        } catch (err) {
+          console.warn('跳过图片自动清理：无法安全读取全部草稿，避免误删图片:', err);
+          return;
+        }
+        for (const id of Array.from(imageStore.keys())) {
+          if (!used.has(id)) imageStore.delete(id);
+        }
+        if (mediaHelper) {
+          await mediaHelper.pruneUnusedLocalImages(used);
+          await refreshLocalImages();
+        }
+      }).catch((err) => {
+        console.warn('图片清理失败（已保留现有图片）:', err);
+      });
+      return pruneQueue;
     }
     async function refreshLocalImages() {
       if (!mediaHelper) return;
@@ -1178,6 +1209,35 @@ const app = createApp({
       showToast('copy');
     }
     async function deleteLocalImageItem(id) {
+      const marker = `img:${id}`;
+      try {
+        const refs = [];
+        if (String(markdownText.value || '').includes(marker)) {
+          refs.push(`当前文稿「${currentDocTitle.value}」`);
+        }
+        if (docsHelper) {
+          const allDocs = await docsHelper.listDocs({ strict: true });
+          for (const doc of allDocs) {
+            if (doc.id === currentDocId.value) continue;
+            if (String(doc.content || '').includes(marker)) {
+              refs.push(`草稿「${doc.title || '未命名文稿'}」`);
+            }
+          }
+        }
+        const history = lsReadJSON('md-converter-history', []);
+        const histCount = history.filter((item) => String(item?.content || '').includes(marker)).length;
+        if (histCount > 0) refs.push(`${histCount} 条历史记录`);
+        if (refs.length > 0) {
+          const summary = refs.slice(0, 3).join('、') + (refs.length > 3 ? ` 等 ${refs.length} 处` : '');
+          if (!confirm(`这张图片正被 ${summary} 引用，删除后对应位置将无法显示图片。\n确定要永久删除吗？`)) {
+            return;
+          }
+        }
+      } catch {
+        if (!confirm('暂时无法检查其他草稿是否引用这张图片，强行删除可能导致其他草稿裂图。\n确定要继续删除吗？')) {
+          return;
+        }
+      }
       imageStore.delete(id);
       if (mediaHelper) await mediaHelper.deleteLocalImage(id);
       await refreshLocalImages();
@@ -1185,13 +1245,19 @@ const app = createApp({
     }
     async function cleanupUnusedLocalImages() {
       if (!mediaHelper) return;
-      const used = collectUsedImageIds();
-      const { removed } = await mediaHelper.pruneUnusedLocalImages(used);
-      for (const id of Array.from(imageStore.keys())) {
-        if (!used.has(id)) imageStore.delete(id);
+      try {
+        if (!injectParam) await persistActiveDocNow();
+        const used = await collectUsedImageIdsSafe();
+        const { removed } = await mediaHelper.pruneUnusedLocalImages(used);
+        for (const id of Array.from(imageStore.keys())) {
+          if (!used.has(id)) imageStore.delete(id);
+        }
+        await refreshLocalImages();
+        showToast(removed > 0 ? 'media-pruned' : 'media-clean-none');
+      } catch (err) {
+        console.warn('清理未使用图片已中止:', err);
+        alert('已中止清理：无法完整读取多文档草稿库，为防止误删图片已保留全部本地图片。');
       }
-      await refreshLocalImages();
-      showToast(removed > 0 ? 'media-pruned' : 'save');
     }
     function formatMediaSize(bytes) {
       return mediaHelper ? mediaHelper.formatBytes(bytes) : `${bytes || 0} B`;
@@ -1225,7 +1291,20 @@ const app = createApp({
     }
 
     // ─── 导出 Markdown (.md) ──────────────────
-    function exportMarkdown() {
+    async function exportMarkdown() {
+      const referencedIds = mediaHelper && typeof mediaHelper.extractImageIds === 'function'
+        ? mediaHelper.extractImageIds(markdownText.value)
+        : new Set();
+      let missingLocalImage = false;
+      for (const id of referencedIds) {
+        if (!imageStore.has(id)) {
+          missingLocalImage = true;
+          break;
+        }
+      }
+      if (missingLocalImage && mediaHelper) {
+        try { await refreshLocalImages(); } catch {}
+      }
       const content = expandImagePlaceholders(markdownText.value);
       const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
       const url = URL.createObjectURL(blob);
@@ -1503,12 +1582,36 @@ ${bodyHtml}
       }
     }
 
-    // ─── 数据备份（导出/导入全部本地数据，默认剔除 API Key/Token 防泄露）──────
-    function exportBackup() {
+    // ─── 数据备份（全量导出/导入：localStorage + IndexedDB 多文档草稿箱与本地图库，默认剔除 API Key/Token）──────
+    async function exportBackup() {
+      if (isRestoringBackup) return;
+      let docs = [];
+      let media = [];
+      try {
+        if (!injectParam && docsHelper) {
+          clearTimeout(docsSaveTimer);
+          await persistActiveDocNow();
+        }
+        if (docsHelper) {
+          docs = await docsHelper.listDocs({ strict: true });
+        }
+        if (mediaHelper) {
+          if (localStorage.getItem(IMAGE_STORE_KEY)) {
+            await mediaHelper.migrateFromLegacyLocalStorage();
+          }
+          media = await mediaHelper.listLocalImages({ strict: true });
+        }
+      } catch (err) {
+        alert('备份失败：无法完整读取多文档草稿库或本地图库，请刷新页面后重试。\n' + ((err && err.message) || err));
+        return;
+      }
+
       const data = {};
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
         if (!k || !k.startsWith('md-converter-')) continue;
+        // 本地图库已由 indexedDB.media 完整承载，避免与旧 localStorage 镜像重复打包
+        if (k === IMAGE_STORE_KEY && mediaHelper) continue;
         if (!backupIncludeSecrets.value) {
           if (k === 'md-converter-deepseek-key' || k === 'md-converter-smms-token') continue;
           if (k === 'md-converter-ai-config') {
@@ -1528,14 +1631,33 @@ ${bodyHtml}
         }
         data[k] = localStorage.getItem(k);
       }
+
+      // 确保正常模式下当前草稿与活跃文稿 ID 明确写入备份，防止恢复到有旧草稿的设备时被脏值覆盖
+      if (!injectParam) {
+        data['md-converter-draft'] = markdownText.value;
+        if (currentDocId.value) {
+          data['md-converter-active-doc-id'] = currentDocId.value;
+        }
+      }
+
       const payload = {
         __mopai_backup: true,
-        version: 3,
+        version: 4,
         includesSecrets: Boolean(backupIncludeSecrets.value),
         exportedAt: new Date().toISOString(),
+        summary: {
+          docsCount: docs.length,
+          imagesCount: media.length,
+          historyCount: lsReadJSON('md-converter-history', []).length,
+        },
         data,
+        indexedDB: {
+          docs,
+          media,
+        },
       };
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const jsonText = media.length > 0 ? JSON.stringify(payload) : JSON.stringify(payload, null, 2);
+      const blob = new Blob([jsonText], { type: 'application/json' });
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
       const now = new Date();
@@ -1543,32 +1665,101 @@ ${bodyHtml}
       link.download = `mopai-backup-${stamp}.json`;
       link.click();
       URL.revokeObjectURL(link.href);
+      backupToastText.value = `已导出全量备份（${docs.length} 篇草稿 · ${media.length} 张本地图片）`;
       showToast('export-backup');
     }
 
-    function importBackup(event) {
-      const file = event.target.files[0];
+    async function importBackup(event) {
+      const file = event.target.files?.[0];
       event.target.value = '';
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        let payload;
-        try { payload = JSON.parse(e.target.result); }
-        catch { alert('文件解析失败，请选择有效的 MoPai 备份文件'); return; }
-        if (!payload || payload.__mopai_backup !== true || typeof payload.data !== 'object' || !payload.data) {
-          alert('这不是有效的 MoPai 备份文件'); return;
+      let rawText;
+      try {
+        rawText = typeof file.text === 'function'
+          ? await file.text()
+          : await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = (e) => resolve(e.target.result);
+              reader.onerror = () => reject(new Error('文件读取失败'));
+              reader.readAsText(file);
+            });
+      } catch (err) {
+        alert('文件读取失败：' + ((err && err.message) || err));
+        return;
+      }
+
+      let payload;
+      try { payload = JSON.parse(rawText); }
+      catch { alert('文件解析失败，请选择有效的 MoPai 备份文件'); return; }
+      if (!payload || payload.__mopai_backup !== true || typeof payload.data !== 'object' || !payload.data || Array.isArray(payload.data)) {
+        alert('这不是有效的 MoPai 备份文件'); return;
+      }
+
+      const hasIdbSection = payload.indexedDB !== undefined && payload.indexedDB !== null;
+      if (hasIdbSection) {
+        const validObj = typeof payload.indexedDB === 'object' && !Array.isArray(payload.indexedDB);
+        const validDocs = payload.indexedDB.docs === undefined || Array.isArray(payload.indexedDB.docs);
+        const validMedia = payload.indexedDB.media === undefined || Array.isArray(payload.indexedDB.media);
+        if (!validObj || !validDocs || !validMedia) {
+          alert('备份文件中的多文档或本地图库结构已损坏，已取消导入');
+          return;
         }
-        if (!confirm('导入将覆盖当前的草稿、历史、设置等全部数据，确认继续？')) return;
-        try {
-          Object.entries(payload.data).forEach(([k, v]) => {
-            if (typeof k === 'string' && k.startsWith('md-converter-') && typeof v === 'string') {
-              localStorage.setItem(k, v);
+      }
+
+      const confirmMsg = hasIdbSection
+        ? `导入将恢复 ${Array.isArray(payload.indexedDB.docs) ? payload.indexedDB.docs.length : 0} 篇草稿、${Array.isArray(payload.indexedDB.media) ? payload.indexedDB.media.length : 0} 张本地图片以及历史与设置，并覆盖当前数据，确认继续？`
+        : '检测到旧版备份（仅含单篇草稿、历史与设置，不含多文档库与本地图片）。导入将覆盖设置与当前草稿，并保留现有多文档库中的其他草稿和本地图片，确认继续？';
+      if (!confirm(confirmMsg)) return;
+
+      isRestoringBackup = true;
+      clearTimeout(docsSaveTimer);
+      try {
+        let restoredDocs = null;
+        if (hasIdbSection) {
+          if (Array.isArray(payload.indexedDB.docs) && docsHelper) {
+            restoredDocs = await docsHelper.replaceAllDocs(payload.indexedDB.docs);
+          }
+          if (Array.isArray(payload.indexedDB.media) && mediaHelper) {
+            await mediaHelper.replaceAllLocalImages(payload.indexedDB.media);
+          }
+        }
+
+        const skipLegacyImages = hasIdbSection && Array.isArray(payload.indexedDB.media);
+        if (skipLegacyImages) {
+          try { localStorage.removeItem(IMAGE_STORE_KEY); } catch {}
+        }
+
+        Object.entries(payload.data).forEach(([k, v]) => {
+          if (skipLegacyImages && k === IMAGE_STORE_KEY) return;
+          if (typeof k === 'string' && k.startsWith('md-converter-') && typeof v === 'string') {
+            localStorage.setItem(k, v);
+          }
+        });
+
+        if (hasIdbSection && Array.isArray(payload.indexedDB.docs)) {
+          if (!Object.prototype.hasOwnProperty.call(payload.data, 'md-converter-history')) {
+            try { localStorage.removeItem('md-converter-history'); } catch {}
+          }
+          if (Array.isArray(restoredDocs) && restoredDocs.length > 0) {
+            const activeId = localStorage.getItem('md-converter-active-doc-id');
+            const activeDoc = restoredDocs.find((d) => d.id === activeId) || restoredDocs[0];
+            localStorage.setItem('md-converter-active-doc-id', activeDoc.id);
+            if (!Object.prototype.hasOwnProperty.call(payload.data, 'md-converter-draft')) {
+              localStorage.setItem('md-converter-draft', activeDoc.content);
             }
-          });
-        } catch (err) { alert('写入失败：' + ((err && err.message) || err)); return; }
-        location.reload();
-      };
-      reader.readAsText(file);
+          } else {
+            localStorage.removeItem('md-converter-active-doc-id');
+          }
+        } else if (!Object.prototype.hasOwnProperty.call(payload.data, 'md-converter-active-doc-id')) {
+          // 旧版备份没有 active-doc-id：移除当前指向，让重启后的 initDocsStore 把旧草稿作为新文档载入，不覆盖现有多文档
+          localStorage.removeItem('md-converter-active-doc-id');
+        }
+      } catch (err) {
+        isRestoringBackup = false;
+        alert('恢复失败：' + ((err && err.message) || err));
+        return;
+      }
+      location.reload();
     }
 
     // ─── 分发到多平台（WechatSync）─────
@@ -1927,12 +2118,12 @@ ${bodyHtml}
       if (item.theme && themes[item.theme]) currentTheme.value = item.theme;
       showHistory.value = false;
     }
-    function deleteHistory(id) {
+    async function deleteHistory(id) {
       let history = lsReadJSON('md-converter-history', []);
       history = history.filter(item => item.id !== id);
       lsSet('md-converter-history', JSON.stringify(history));
       historyList.value = history;
-      pruneImageStore();
+      await pruneImageStore();
     }
     function toggleHistory() {
       showHistory.value = !showHistory.value;
@@ -2502,7 +2693,7 @@ ${bodyHtml}
     }
 
     async function persistActiveDocNow() {
-      if (!docsHelper || injectParam) return;
+      if (!docsHelper || injectParam || isRestoringBackup) return;
       if (!currentDocId.value) {
         const rec = docsHelper.createDocRecord({ content: markdownText.value, theme: currentTheme.value });
         currentDocId.value = rec.id;
@@ -3023,7 +3214,7 @@ ${bodyHtml}
     });
 
     watch(markdownText, () => {
-      if (injectParam || !docsHelper) return;
+      if (injectParam || !docsHelper || isRestoringBackup) return;
       clearTimeout(docsSaveTimer);
       docsSaveTimer = setTimeout(() => { persistActiveDocNow().catch(() => {}); }, 450);
     });
@@ -3055,7 +3246,7 @@ ${bodyHtml}
       xhsDialogRef, xhsStyleList, xhsConfig, xhsCards, xhsExporting, xhsStatus,
       openXhsStudio, closeXhsStudio, onXhsDialogClose, setXhsOption, regenerateXhsCards,
       exportSingleXhsCard, exportAllXhsCardsZip,
-      isDragging, handleDragLeave, backupIncludeSecrets,
+      isDragging, handleDragLeave, backupIncludeSecrets, backupToastText,
       showPublish, publishStatus, platforms, togglePublish, publishTo,
       selectTheme, toggleDarkMode, toggleSettings, toggleToc, toggleMobilePreview, toggleFootnote,
       onThemeHover, onThemeLeave,
