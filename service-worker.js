@@ -2,7 +2,7 @@
 // MoPai 墨排 — Service Worker (PWA 离线支持)
 // ============================================
 
-const CACHE_NAME = 'mopai-v25';
+const CACHE_NAME = 'mopai-v26';
 const STATIC_ASSETS = [
   './',
   './index.html',

@@ -2383,7 +2383,7 @@ ${bodyHtml}
         required: ['content'],
         run: ({ content }) => {
           if (!content || content.length < 10) throw new Error('content 太短');
-          return { pending: { kind: 'pending', label: '整篇改写提案（' + markdownText.value.length + ' → ' + content.length + ' 字）', text: content } };
+          return { pending: { kind: 'pending', label: '整篇改写提案（' + markdownText.value.length + ' → ' + content.length + ' 字）', text: content, docId: currentDocId.value || '' } };
         },
       },
     };
@@ -2401,9 +2401,9 @@ ${bodyHtml}
         return { scope: 'style', theme: currentTheme.value, color: customColor.value, font: fontFamily.value, size: fontSize.value };
       }
       if (scope === 'text') {
-        return { scope: 'text', text: markdownText.value };
+        return { scope: 'text', text: markdownText.value, docId: currentDocId.value || '' };
       }
-      return { scope: 'all', theme: currentTheme.value, color: customColor.value, font: fontFamily.value, size: fontSize.value, text: markdownText.value };
+      return { scope: 'all', theme: currentTheme.value, color: customColor.value, font: fontFamily.value, size: fontSize.value, text: markdownText.value, docId: currentDocId.value || '' };
     }
     function aiRestore(s) {
       if (!s) return;
@@ -2506,6 +2506,7 @@ ${bodyHtml}
       aiBusy.value = true;
       aiScroll();
       const ctrl = aiAborter = new AbortController();
+      const requestDocId = currentDocId.value || '';
 
       try {
         for (let round = 0; ; round++) {
@@ -2531,6 +2532,12 @@ ${bodyHtml}
           });
           for (const tc of toolCalls) {
             const scope = (tc.name === 'set_theme' || tc.name === 'set_style') ? 'style' : 'text';
+            if (scope === 'text' && requestDocId && currentDocId.value && requestDocId !== currentDocId.value) {
+              const msg = '请求期间已切换文稿，已取消写入以避免覆盖当前文稿';
+              reply.ops.push({ kind: 'warn', label: tc.name + '：' + msg });
+              messages.push({ role: 'tool', tool_call_id: tc.id, content: '失败：' + msg });
+              continue;
+            }
             const before = aiSnapshot(scope);
             const r = dispatchAiTool(tc);
             if (r.error) reply.ops.push({ kind: 'warn', label: tc.name + '：' + r.error });
@@ -2551,6 +2558,11 @@ ${bodyHtml}
     }
 
     function applyAiOp(op) {
+      if (!op?.pending) return;
+      if (op.pending.docId && currentDocId.value && op.pending.docId !== currentDocId.value) {
+        alert('当前已切换到其他文稿，已取消应用改写，请切回原文稿后再操作。');
+        return;
+      }
       const before = aiSnapshot('text');
       applyAiText(op.pending.text);
       op.before = before;
@@ -2560,6 +2572,10 @@ ${bodyHtml}
     }
     function undoAiOp(op) {
       if (!op.before) return;
+      if (op.before.scope !== 'style' && op.before.docId && currentDocId.value && op.before.docId !== currentDocId.value) {
+        alert('当前已切换到其他文稿，请切回原文稿后再撤销。');
+        return;
+      }
       aiRestore(op.before);
       op.kind = 'undo';
       op.label = '已撤销';
@@ -2883,6 +2899,7 @@ ${bodyHtml}
 
       const selStart = isSelection ? editorSelection.value.start : 0;
       const selEnd = isSelection ? editorSelection.value.end : before.length;
+      const requestDocId = currentDocId.value || '';
       const beforeReport = humanizerHelper.analyzeAiFlavor(before);
       const messages = humanizerHelper.buildRewriteMessages(before, humanizeStyle.value, beforeReport, isSelection, humanizeIntensity.value);
 
@@ -2909,6 +2926,7 @@ ${bodyHtml}
         const fidelity = humanizerHelper.verifyFidelity(before, after);
         const intensityName = humanizerHelper.REWRITE_INTENSITIES?.[humanizeIntensity.value]?.name || '标准去味';
         humanizeProposal.value = {
+          docId: requestDocId,
           before,
           after,
           isSelection,
@@ -2936,21 +2954,36 @@ ${bodyHtml}
     function applyHumanizeProposal() {
       const p = humanizeProposal.value;
       if (!p || p.applied) return;
-      p.undoBefore = markdownText.value;
-      if (p.isSelection) {
-        const cur = markdownText.value;
-        // 优先按记录选区替换；若期间文本微调过则回退到精确子串查找
-        if (cur.slice(p.selStart, p.selEnd) === p.before) {
-          applyAiText(cur.slice(0, p.selStart) + p.after + cur.slice(p.selEnd));
-        } else {
-          const idx = cur.indexOf(p.before);
-          if (idx !== -1) applyAiText(cur.slice(0, idx) + p.after + cur.slice(idx + p.before.length));
-          else applyAiText(p.after);
+      humanizeError.value = '';
+      const cur = markdownText.value;
+      const res = humanizerHelper && typeof humanizerHelper.applyRewritePatch === 'function'
+        ? humanizerHelper.applyRewritePatch({
+            currentDoc: cur,
+            currentDocId: currentDocId.value || '',
+            proposalDocId: p.docId || '',
+            before: p.before,
+            after: p.after,
+            isSelection: p.isSelection,
+            selStart: p.selStart,
+            selEnd: p.selEnd,
+          })
+        : { ok: false, message: '改写补丁模块未就绪，已取消应用。' };
+
+      if (!res.ok) {
+        humanizeError.value = res.message || '无法安全定位原选区，未改动当前正文。请重新选中后再改写。';
+        return;
+      }
+      if (!p.isSelection && res.docChanged) {
+        if (!confirm('等待 AI 改写期间正文已被手改，继续应用将覆盖这些改动（可随时点「撤销改写」还原）。确认继续？')) {
+          return;
         }
+      }
+
+      p.undoBefore = cur;
+      applyAiText(res.nextDoc);
+      if (p.isSelection) {
         editorSelection.value = { start: 0, end: 0, text: '' };
         humanizeScope.value = 'doc';
-      } else {
-        applyAiText(p.after);
       }
       humanizeDebouncedDoc.value = markdownText.value;
       p.applied = true;
@@ -2960,6 +2993,11 @@ ${bodyHtml}
     function undoHumanizeProposal() {
       const p = humanizeProposal.value;
       if (!p || !p.applied || p.undoBefore === null) return;
+      if (p.docId && currentDocId.value && p.docId !== currentDocId.value) {
+        humanizeError.value = '当前已切换到其他文稿，请切回原文稿后再撤销改写。';
+        return;
+      }
+      humanizeError.value = '';
       applyAiText(p.undoBefore);
       humanizeDebouncedDoc.value = markdownText.value;
       p.applied = false;

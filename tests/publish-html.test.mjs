@@ -928,6 +928,135 @@ async function main() {
     assert(hum.scoreAfterApply < hum.scoreBefore, `Score should drop after humanizing (${hum.scoreBefore} -> ${hum.scoreAfterApply})`);
     assert.equal(hum.undoneOk, true, 'Undoing proposal should restore exact pre-apply document');
 
+    // Verify fail-closed selection rewrite safety:
+    // 1) Editing the selected paragraph while waiting for AI must abort apply and NEVER replace full doc
+    // 2) Untouched selection rewrite replaces ONLY the selected slice and supports undo
+    // 3) Switching to another doc before clicking apply must refuse overwriting the new doc
+    const selectionSafetyResult = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (async () => {
+          const ta = document.querySelector('.editor-textarea');
+          const origDoc = '# 开头保留章节\\n\\n这是一段准备做局部去味改写的测试段落，原文长度完全满足选区门槛。\\n\\n## 结尾保留章节\\n\\n底部正文绝对不能被意外清空。';
+          const targetPara = '这是一段准备做局部去味改写的测试段落，原文长度完全满足选区门槛。';
+          ta.value = origDoc;
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise(r => setTimeout(r, 80));
+
+          // Select middle paragraph and switch scope to 选中段
+          const s = origDoc.indexOf(targetPara);
+          const e = s + targetPara.length;
+          ta.focus();
+          ta.setSelectionRange(s, e);
+          ta.dispatchEvent(new Event('select', { bubbles: true }));
+          await new Promise(r => setTimeout(r, 60));
+          Array.from(document.querySelectorAll('.humanize-scope-btn')).find(b => b.textContent.includes('选中段')).click();
+          await new Promise(r => setTimeout(r, 50));
+
+          // Case 1: Mock delayed streaming; user edits the selected paragraph mid-flight
+          window.aiClient.chatStream = async ({ onDelta }) => {
+            await new Promise(r => setTimeout(r, 120));
+            const rewritten = '改写后的精炼测试段落。';
+            onDelta(rewritten);
+            return { text: rewritten, toolCalls: [] };
+          };
+          document.querySelector('.humanize-run-row button').click();
+          await new Promise(r => setTimeout(r, 30));
+
+          // Hand-edit inside the selected paragraph while AI is still generating
+          const editedDoc = origDoc.replace('原文长度完全满足选区门槛', '等待期间手改了这句话');
+          ta.value = editedDoc;
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise(r => setTimeout(r, 180));
+
+          // Click "应用改写" -> MUST refuse and leave editedDoc completely untouched
+          Array.from(document.querySelectorAll('.humanize-proposal-actions button')).find(b => b.textContent.includes('应用改写')).click();
+          await new Promise(r => setTimeout(r, 60));
+          const docAfterBlockedApply = ta.value;
+          const missingErrText = document.querySelector('.ai-test-status.err')?.textContent?.trim() || '';
+          const stillUnapplied = Boolean(Array.from(document.querySelectorAll('.humanize-proposal-actions button')).find(b => b.textContent.includes('应用改写')));
+
+          // Case 2: Re-select the edited paragraph and apply cleanly without mid-flight conflict
+          const editedPara = '这是一段准备做局部去味改写的测试段落，等待期间手改了这句话。';
+          const s2 = editedDoc.indexOf(editedPara);
+          ta.focus();
+          ta.setSelectionRange(s2, s2 + editedPara.length);
+          ta.dispatchEvent(new Event('select', { bubbles: true }));
+          await new Promise(r => setTimeout(r, 50));
+          Array.from(document.querySelectorAll('.humanize-scope-btn')).find(b => b.textContent.includes('选中段')).click();
+          await new Promise(r => setTimeout(r, 50));
+
+          window.aiClient.chatStream = async ({ onDelta }) => {
+            const rewritten = '只改写了选中的这一段，口语更顺。';
+            onDelta(rewritten);
+            return { text: rewritten, toolCalls: [] };
+          };
+          document.querySelector('.humanize-run-row button').click();
+          await new Promise(r => setTimeout(r, 120));
+          Array.from(document.querySelectorAll('.humanize-proposal-actions button')).find(b => b.textContent.includes('应用改写')).click();
+          await new Promise(r => setTimeout(r, 80));
+          const docAfterCleanSelectionApply = ta.value;
+
+          // Undo so proposal becomes unapplied again, then switch to a new doc and try applying -> MUST block cross-doc overwrite
+          Array.from(document.querySelectorAll('.humanize-proposal-actions button')).find(b => b.textContent.includes('撤销改写')).click();
+          await new Promise(r => setTimeout(r, 80));
+          const docAfterSelectionUndo = ta.value;
+
+          // Close AI panel temporarily to switch docs via doc modal, then re-open AI panel and try applying stale proposal
+          document.querySelector('.ai-panel .close-btn')?.click();
+          await new Promise(r => setTimeout(r, 60));
+          document.querySelector('.doc-switcher-btn').click();
+          await new Promise(r => setTimeout(r, 120));
+          Array.from(document.querySelectorAll('.docs-toolbar button')).find(b => b.textContent.includes('新建文稿')).click();
+          await new Promise(r => setTimeout(r, 150));
+          const otherDocBeforeApply = ta.value;
+
+          Array.from(document.querySelectorAll('.editor-action-btn')).find(b => b.textContent.includes('去AI味')).click();
+          await new Promise(r => setTimeout(r, 80));
+          Array.from(document.querySelectorAll('.humanize-proposal-actions button')).find(b => b.textContent.includes('应用改写')).click();
+          await new Promise(r => setTimeout(r, 60));
+          const otherDocAfterBlockedApply = ta.value;
+          const crossDocErrText = document.querySelector('.ai-test-status.err')?.textContent?.trim() || '';
+
+          // Switch back to the prose doc and reopen 去AI味 so subsequent Zhuque test has rich text
+          document.querySelector('.ai-panel .close-btn')?.click();
+          await new Promise(r => setTimeout(r, 60));
+          document.querySelector('.doc-switcher-btn').click();
+          await new Promise(r => setTimeout(r, 120));
+          const origDocItem = Array.from(document.querySelectorAll('.doc-item')).find(el => el.textContent.includes('开头保留章节'));
+          if (origDocItem) origDocItem.click();
+          await new Promise(r => setTimeout(r, 150));
+          Array.from(document.querySelectorAll('.editor-action-btn')).find(b => b.textContent.includes('去AI味')).click();
+          await new Promise(r => setTimeout(r, 80));
+
+          return {
+            preservedOnMissing: docAfterBlockedApply === editedDoc,
+            missingErrText,
+            stillUnapplied,
+            cleanSelectionReplacedOnlyTarget:
+              docAfterCleanSelectionApply.includes('# 开头保留章节') &&
+              docAfterCleanSelectionApply.includes('只改写了选中的这一段，口语更顺。') &&
+              docAfterCleanSelectionApply.includes('底部正文绝对不能被意外清空。') &&
+              !docAfterCleanSelectionApply.includes(editedPara),
+            selectionUndoExact: docAfterSelectionUndo === editedDoc,
+            crossDocPreserved: otherDocAfterBlockedApply === otherDocBeforeApply,
+            crossDocErrText,
+          };
+        })()
+      `,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+
+    assert(!selectionSafetyResult.exceptionDetails, `selectionSafetyResult failed: ${JSON.stringify(selectionSafetyResult.exceptionDetails)}`);
+    const ss = selectionSafetyResult.result.value;
+    assert.equal(ss.preservedOnMissing, true, 'Editing selected paragraph while waiting for AI must NOT overwrite whole document on apply');
+    assert.match(ss.missingErrText, /原选中段落已被修改|未改动/, `Expected clear missing-selection warning, got "${ss.missingErrText}"`);
+    assert.equal(ss.stillUnapplied, true, 'Blocked apply must leave proposal unapplied');
+    assert.equal(ss.cleanSelectionReplacedOnlyTarget, true, 'Untouched selection rewrite should replace only the selected paragraph');
+    assert.equal(ss.selectionUndoExact, true, 'Undoing selection rewrite should restore exact pre-apply doc');
+    assert.equal(ss.crossDocPreserved, true, 'Applying stale proposal after switching docs must NOT overwrite the new doc');
+    assert.match(ss.crossDocErrText, /已切换到其他文稿/, `Expected cross-doc warning, got "${ss.crossDocErrText}"`);
+
     // Verify Zhuque zero-Key quick test, selection floating bar, and IndexedDB multi-doc drafts
     const wrapUpResult = await cdp.send('Runtime.evaluate', {
       expression: `

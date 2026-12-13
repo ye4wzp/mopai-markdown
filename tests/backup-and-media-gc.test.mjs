@@ -5,6 +5,7 @@ import path from 'node:path';
 
 const docsModulePath = path.resolve(import.meta.dirname, '../js/docs-store.js');
 const mediaModulePath = path.resolve(import.meta.dirname, '../js/media-store.js');
+const humanizerModulePath = path.resolve(import.meta.dirname, '../js/humanizer.js');
 
 async function loadFreshUmd(filePath, globalName, { indexedDB: mockIdb = undefined } = {}) {
   const code = await readFile(filePath, 'utf8');
@@ -140,4 +141,101 @@ test('guardrail: every IndexedDB store in js/ is registered and wired into backu
   assert.match(appSrc, /mediaHelper\.listLocalImages\(\{\s*strict:\s*true\s*\}\)/, 'app.js must strictly read mopai-media-db for backup');
   assert.match(appSrc, /docsHelper\.replaceAllDocs\(/, 'app.js importBackup must restore mopai-docs-db');
   assert.match(appSrc, /mediaHelper\.replaceAllLocalImages\(/, 'app.js importBackup must restore mopai-media-db');
+  assert.match(appSrc, /humanizerHelper\.applyRewritePatch\(/, 'app.js applyHumanizeProposal must route through fail-closed applyRewritePatch');
+});
+
+test('humanizer applyRewritePatch fails closed when selection is modified, ambiguous, or doc switched', async () => {
+  const humanizer = await loadFreshUmd(humanizerModulePath, 'MoPaiHumanizer');
+  const doc = '# 开头\n\n需要改写的一段话，字数足够长。\n\n结尾段落。';
+  const before = '需要改写的一段话，字数足够长。';
+  const selStart = doc.indexOf(before);
+  const selEnd = selStart + before.length;
+
+  // 1. Exact range match replaces only the selected slice
+  const exact = humanizer.applyRewritePatch({
+    currentDoc: doc,
+    currentDocId: 'doc-a',
+    proposalDocId: 'doc-a',
+    before,
+    after: '改写后的自然句子。',
+    isSelection: true,
+    selStart,
+    selEnd,
+  });
+  assert.equal(exact.ok, true);
+  assert.equal(exact.matchedBy, 'range');
+  assert.equal(exact.nextDoc, '# 开头\n\n改写后的自然句子。\n\n结尾段落。');
+
+  // 2. Shifted unique match still replaces only that unique paragraph
+  const shiftedDoc = '# 新增前言\n\n' + doc;
+  const shifted = humanizer.applyRewritePatch({
+    currentDoc: shiftedDoc,
+    currentDocId: 'doc-a',
+    proposalDocId: 'doc-a',
+    before,
+    after: '改写后的自然句子。',
+    isSelection: true,
+    selStart,
+    selEnd,
+  });
+  assert.equal(shifted.ok, true);
+  assert.equal(shifted.matchedBy, 'unique-substring');
+  assert.equal(shifted.nextDoc, '# 新增前言\n\n# 开头\n\n改写后的自然句子。\n\n结尾段落。');
+
+  // 3. User edited inside the selected paragraph while waiting for AI -> MUST fail closed, NEVER overwrite full doc
+  const editedDoc = doc.replace('字数足够长', '我刚手改过');
+  const missing = humanizer.applyRewritePatch({
+    currentDoc: editedDoc,
+    currentDocId: 'doc-a',
+    proposalDocId: 'doc-a',
+    before,
+    after: '改写后的自然句子。',
+    isSelection: true,
+    selStart,
+    selEnd,
+  });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.reason, 'selection-missing');
+  assert.equal(missing.nextDoc, undefined);
+
+  // 4. Shifted doc with duplicate occurrences -> MUST refuse ambiguous replacement
+  const dupDoc = '# 新增较长前言导致选区偏移\n\n' + before + '\n\n中间\n\n' + before + '\n\n结尾';
+  const ambiguous = humanizer.applyRewritePatch({
+    currentDoc: dupDoc,
+    currentDocId: 'doc-a',
+    proposalDocId: 'doc-a',
+    before,
+    after: '改写后的自然句子。',
+    isSelection: true,
+    selStart,
+    selEnd,
+  });
+  assert.equal(ambiguous.ok, false);
+  assert.equal(ambiguous.reason, 'selection-ambiguous');
+
+  // 5. Switched to another doc while waiting -> MUST refuse both selection and whole-doc overwrite
+  const switched = humanizer.applyRewritePatch({
+    currentDoc: '# 另一篇草稿',
+    currentDocId: 'doc-b',
+    proposalDocId: 'doc-a',
+    before,
+    after: '改写后的自然句子。',
+    isSelection: false,
+    selStart: 0,
+    selEnd: doc.length,
+  });
+  assert.equal(switched.ok, false);
+  assert.equal(switched.reason, 'doc-switched');
+
+  // 6. Whole-doc rewrite flags whether doc changed during AI wait
+  const fullChanged = humanizer.applyRewritePatch({
+    currentDoc: doc + '\n新增一句',
+    currentDocId: 'doc-a',
+    proposalDocId: 'doc-a',
+    before: doc,
+    after: '# 新全文',
+    isSelection: false,
+  });
+  assert.equal(fullChanged.ok, true);
+  assert.equal(fullChanged.docChanged, true);
 });

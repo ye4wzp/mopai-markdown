@@ -893,6 +893,70 @@
     return stripped;
   }
 
+  // ─── 安全应用改写补丁（Fail-Closed：选区失效 / 歧义 / 跨文稿绝不兜底覆写整篇）───
+  function applyRewritePatch({
+    currentDoc,
+    currentDocId = '',
+    proposalDocId = '',
+    before = '',
+    after = '',
+    isSelection = false,
+    selStart = 0,
+    selEnd = 0,
+  } = {}) {
+    const cur = String(currentDoc ?? '');
+    if (proposalDocId && currentDocId && proposalDocId !== currentDocId) {
+      return {
+        ok: false,
+        reason: 'doc-switched',
+        message: '当前已切换到其他文稿，已取消应用改写，避免覆盖当前文稿。请切回原文稿或重新改写。',
+      };
+    }
+    if (!isSelection) {
+      return {
+        ok: true,
+        nextDoc: String(after ?? ''),
+        docChanged: cur !== String(before ?? ''),
+        matchedBy: 'full-doc',
+      };
+    }
+    const target = String(before ?? '');
+    if (!target) {
+      return {
+        ok: false,
+        reason: 'empty-selection',
+        message: '原选区内容为空，未改动正文。请重新选中需要改写的段落。',
+      };
+    }
+    if (selStart >= 0 && selEnd >= selStart && cur.slice(selStart, selEnd) === target) {
+      return {
+        ok: true,
+        nextDoc: cur.slice(0, selStart) + String(after ?? '') + cur.slice(selEnd),
+        matchedBy: 'range',
+      };
+    }
+    const firstIdx = cur.indexOf(target);
+    if (firstIdx === -1) {
+      return {
+        ok: false,
+        reason: 'selection-missing',
+        message: '原选中段落已被修改或删除，未改动当前正文。请重新选中后再改写。',
+      };
+    }
+    if (cur.indexOf(target, firstIdx + 1) !== -1) {
+      return {
+        ok: false,
+        reason: 'selection-ambiguous',
+        message: '正文发生位移且选中片段出现多次，无法确定替换位置，未改动当前正文。请重新选中后再改写。',
+      };
+    }
+    return {
+      ok: true,
+      nextDoc: cur.slice(0, firstIdx) + String(after ?? '') + cur.slice(firstIdx + target.length),
+      matchedBy: 'unique-substring',
+    };
+  }
+
   return {
     REWRITE_STYLES,
     REWRITE_INTENSITIES,
@@ -901,6 +965,7 @@
     extractFrozenAnchors,
     verifyFidelity,
     extractPlainTextForDetector,
+    applyRewritePatch,
     quickCleanLocal,
     buildRewriteMessages,
     sanitizeRewriteOutput,
