@@ -6,16 +6,23 @@
 //   mopai render [input.md] [--theme default] [--color #07c160] [--font sans|serif|mono]
 //                [--size 16] [--no-footnote] [--no-mac] [--simple] [--full] [-o out.html]
 //   mopai outline <input.md> [--json]
+//   mopai publish-wechat <input.md> [--dry-run] [--auto-cover] [--json]
+//   mopai serve [--port 8080]
 //   mopai mcp
+//   mopai --version
 // ============================================
-import { readFileSync, writeFileSync, mkdirSync, createReadStream, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, createReadStream, statSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { dirname, extname, normalize, resolve } from 'node:path';
+import { dirname, extname, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractOutline, listThemes, renderMarkdown } from '../lib/renderer.mjs';
 import { publishWechatDraft } from '../lib/wechat-api.mjs';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const pkgVersion = (() => {
+  try { return JSON.parse(readFileSync(resolve(projectRoot, 'package.json'), 'utf8')).version || '3.2.0'; }
+  catch { return '3.2.0'; }
+})();
 const args = process.argv.slice(2);
 const cmd = args[0];
 
@@ -61,9 +68,47 @@ WeChat Draft options (reads WECHAT_APP_ID & WECHAT_APP_SECRET from env):
 
 function getOpt(list, names, fallback = null) {
   for (let i = 0; i < list.length; i++) {
-    if (names.includes(list[i]) && i + 1 < list.length) return list[i + 1];
+    const token = list[i];
+    if (token === '--') break;
+    if (names.includes(token)) {
+      if (i + 1 >= list.length || (list[i + 1].startsWith('-') && list[i + 1] !== '-')) {
+        throw new Error(`Option ${token} requires a value`);
+      }
+      return list[i + 1];
+    }
+    for (const name of names) {
+      if (name.startsWith('--') && token.startsWith(name + '=')) {
+        return token.slice(name.length + 1);
+      }
+    }
   }
   return fallback;
+}
+
+function findPositional(list, valueFlags) {
+  let afterDoubleDash = false;
+  for (let i = 0; i < list.length; i++) {
+    const token = list[i];
+    if (!afterDoubleDash && token === '--') { afterDoubleDash = true; continue; }
+    if (!afterDoubleDash && valueFlags.has(token)) { i++; continue; }
+    if (!afterDoubleDash && token.startsWith('-') && token.includes('=')) continue;
+    if (afterDoubleDash || !token.startsWith('-')) return token;
+  }
+  return null;
+}
+
+function validateRenderFlags({ color, font, size }) {
+  if (color !== null && !/^#[0-9a-fA-F]{6}$/.test(color)) {
+    throw new Error(`Invalid --color value (expected #RRGGBB): ${color}`);
+  }
+  if (font && !['sans', 'serif', 'mono'].includes(font)) {
+    throw new Error(`Invalid --font value (expected sans|serif|mono): ${font}`);
+  }
+  const n = Number(size);
+  if (!Number.isFinite(n) || n < 10 || n > 32) {
+    throw new Error(`Invalid --size value (expected 10–32): ${size}`);
+  }
+  return n;
 }
 
 async function readStdin() {
@@ -74,6 +119,10 @@ async function readStdin() {
 
 if (!cmd || cmd === '-h' || cmd === '--help') {
   usage();
+  process.exit(0);
+}
+if (cmd === '-v' || cmd === '--version') {
+  console.log(pkgVersion);
   process.exit(0);
 }
 
@@ -111,20 +160,21 @@ try {
   } else if (cmd === 'render') {
     const rest = args.slice(1);
     const valueFlags = new Set(['--theme', '--color', '--font', '--size', '-o', '--out']);
-    let inputFile = null;
-    for (let i = 0; i < rest.length; i++) {
-      if (valueFlags.has(rest[i])) { i++; continue; }
-      if (!rest[i].startsWith('-')) { inputFile = rest[i]; break; }
+    const inputFile = findPositional(rest, valueFlags);
+    if (!inputFile && process.stdin.isTTY) {
+      usage();
+      console.error('\nError: missing input Markdown file (or pipe via stdin)');
+      process.exit(2);
     }
-    const md = inputFile ? readFileSync(resolve(inputFile), 'utf8') : await readStdin();
-    const rawSize = Number(getOpt(rest, ['--size'], '16'));
-    if (!Number.isFinite(rawSize) || rawSize < 10 || rawSize > 32) {
-      throw new Error(`Invalid --size value: ${getOpt(rest, ['--size'])}`);
-    }
+    const absIn = inputFile ? resolve(inputFile) : null;
+    const md = absIn ? readFileSync(absIn, 'utf8') : await readStdin();
+    const color = getOpt(rest, ['--color']);
+    const fontFamily = getOpt(rest, ['--font'], 'sans');
+    const rawSize = validateRenderFlags({ color, font: fontFamily, size: getOpt(rest, ['--size'], '16') });
     const result = renderMarkdown(md, {
       theme: getOpt(rest, ['--theme'], 'default'),
-      color: getOpt(rest, ['--color']),
-      fontFamily: getOpt(rest, ['--font'], 'sans'),
+      color,
+      fontFamily,
       fontSize: rawSize,
       wechatFootnote: !rest.includes('--no-footnote'),
       macCodeBlock: !rest.includes('--no-mac'),
@@ -135,6 +185,9 @@ try {
     const outPath = getOpt(rest, ['-o', '--out']);
     if (outPath) {
       const abs = resolve(outPath);
+      if (absIn && abs === absIn) {
+        throw new Error('Refusing to overwrite input Markdown file with rendered HTML');
+      }
       mkdirSync(dirname(abs), { recursive: true });
       writeFileSync(abs, result.html, 'utf8');
       console.error(`Rendered "${result.title}" (${result.theme}, ${result.color}) -> ${abs}`);
@@ -147,28 +200,31 @@ try {
       '--theme', '--color', '--font', '--size', '--title', '--author',
       '--digest', '--cover', '--source-url', '--app-id', '--app-secret',
     ]);
-    let inputFile = null;
-    for (let i = 0; i < rest.length; i++) {
-      if (valueFlags.has(rest[i])) { i++; continue; }
-      if (!rest[i].startsWith('-')) { inputFile = rest[i]; break; }
-    }
+    const inputFile = findPositional(rest, valueFlags);
     if (!inputFile) {
       console.error('Error: missing input Markdown file');
       process.exit(2);
     }
+    const color = getOpt(rest, ['--color']);
+    const fontFamily = getOpt(rest, ['--font'], 'sans');
+    const fontSize = validateRenderFlags({ color, font: fontFamily, size: getOpt(rest, ['--size'], '16') });
+    const appSecret = getOpt(rest, ['--app-secret']);
+    if (appSecret) {
+      console.warn('Warning: passing --app-secret on the command line exposes it in process listings; prefer WECHAT_APP_SECRET env var.');
+    }
     const res = await publishWechatDraft({
       inputPath: resolve(inputFile),
       theme: getOpt(rest, ['--theme']),
-      color: getOpt(rest, ['--color']),
-      fontFamily: getOpt(rest, ['--font'], 'sans'),
-      fontSize: Number(getOpt(rest, ['--size'], '16')),
+      color,
+      fontFamily,
+      fontSize,
       title: getOpt(rest, ['--title']),
       author: getOpt(rest, ['--author']),
       digest: getOpt(rest, ['--digest']),
       cover: getOpt(rest, ['--cover']),
       contentSourceUrl: getOpt(rest, ['--source-url']),
       appId: getOpt(rest, ['--app-id']),
-      appSecret: getOpt(rest, ['--app-secret']),
+      appSecret,
       wechatFootnote: !rest.includes('--no-footnote'),
       macCodeBlock: !rest.includes('--no-mac'),
       simple: rest.includes('--simple'),
@@ -209,24 +265,97 @@ try {
       '.gif': 'image/gif',
       '.svg': 'image/svg+xml',
       '.webp': 'image/webp',
+      '.ico': 'image/x-icon',
+      '.woff': 'font/woff',
+      '.woff2': 'font/woff2',
+      '.txt': 'text/plain; charset=utf-8',
+      '.webmanifest': 'application/manifest+json; charset=utf-8',
+    };
+    const PUBLIC_FILES = new Set(['/index.html', '/manifest.json', '/service-worker.js']);
+    const PUBLIC_PREFIXES = ['/css/', '/js/', '/icons/', '/article-assets/'];
+    const rootReal = realpathSync(projectRoot);
+    const isAllowedHost = (hostHeader) => {
+      if (!hostHeader) return true;
+      const h = String(hostHeader).trim().toLowerCase();
+      return /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/.test(h);
     };
     const server = createServer((req, res) => {
-      const pathname = decodeURIComponent(new URL(req.url || '/', 'http://127.0.0.1').pathname);
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { Allow: 'GET, HEAD' });
+        res.end('Method Not Allowed');
+        return;
+      }
+      if (!isAllowedHost(req.headers?.host)) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      const rawUrl = String(req.url || '/');
+      if (/%2f|%5c|%00|\0/i.test(rawUrl.split('?')[0])) {
+        res.writeHead(400);
+        res.end('Bad Request');
+        return;
+      }
+      let pathname;
+      try {
+        pathname = decodeURIComponent(new URL(rawUrl, 'http://127.0.0.1').pathname);
+      } catch {
+        res.writeHead(400);
+        res.end('Bad Request');
+        return;
+      }
       const safePath = pathname === '/' ? '/index.html' : pathname;
-      const absPath = normalize(resolve(projectRoot, '.' + safePath));
-      if (!absPath.startsWith(projectRoot)) {
+      const segments = safePath.split('/').filter(Boolean);
+      if (segments.some((seg) => seg.startsWith('.') || seg === '..' || seg.includes('\\'))) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      if (!PUBLIC_FILES.has(safePath) && !PUBLIC_PREFIXES.some((p) => safePath.startsWith(p))) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      const absPath = normalize(resolve(rootReal, '.' + safePath));
+      if (absPath !== rootReal && !absPath.startsWith(rootReal + sep)) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
       }
       try {
-        if (!statSync(absPath).isFile()) throw new Error('Not a file');
-        res.writeHead(200, { 'Content-Type': MIME[extname(absPath).toLowerCase()] || 'application/octet-stream' });
-        createReadStream(absPath).pipe(res);
+        const fileReal = realpathSync(absPath);
+        if (fileReal !== rootReal && !fileReal.startsWith(rootReal + sep)) {
+          res.writeHead(403);
+          res.end('Forbidden');
+          return;
+        }
+        const st = statSync(fileReal);
+        if (!st.isFile()) throw new Error('Not a file');
+        const ext = extname(fileReal).toLowerCase();
+        const headers = {
+          'Content-Type': MIME[ext] || 'application/octet-stream',
+          'Content-Length': String(st.size),
+          'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'no-referrer',
+          'X-Frame-Options': 'SAMEORIGIN',
+        };
+        if (ext === '.svg') headers['Content-Security-Policy'] = 'sandbox';
+        res.writeHead(200, headers);
+        if (req.method === 'HEAD') { res.end(); return; }
+        const stream = createReadStream(fileReal);
+        stream.on('error', () => {
+          if (!res.headersSent) { res.writeHead(500); res.end('Internal Server Error'); }
+          else res.destroy();
+        });
+        stream.pipe(res);
       } catch {
         res.writeHead(404);
         res.end('Not found');
       }
+    });
+    server.on('error', (err) => {
+      console.error(`Server error: ${err.message || err}`);
+      process.exit(1);
     });
     server.listen(port, '127.0.0.1', () => {
       console.log(`MoPai 墨排已启动: http://127.0.0.1:${port}`);

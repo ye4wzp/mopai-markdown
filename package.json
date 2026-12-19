@@ -4,6 +4,9 @@
   "private": true,
   "description": "优雅高效的多平台 Markdown 排版工具",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "bin": {
     "mopai": "./bin/mopai.mjs",
     "mopai-mcp": "./bin/mopai-mcp.mjs"

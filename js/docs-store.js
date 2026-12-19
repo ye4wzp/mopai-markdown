@@ -48,8 +48,8 @@
     const body = String(markdown || '')
       .replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
       .replace(/```[\s\S]*?```/g, ' ')
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/!\[[^[\]]*\]\([^()]*\)/g, '')
+      .replace(/\[([^[\]]+)\]\([^()]*\)/g, '$1')
       .replace(/^#{1,6}\s+.*$/gm, '')
       .replace(/[*_~`>#|]/g, '')
       .replace(/\s+/g, ' ')
@@ -58,7 +58,10 @@
   }
 
   function countWords(markdown) {
-    const text = String(markdown || '').trim();
+    const text = String(markdown || '')
+      .replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
+      .replace(/img:[A-Za-z0-9_-]+/g, ' ')
+      .trim();
     if (!text) return 0;
     const cn = (text.match(/[\u4e00-\u9fa5]/g) || []).length;
     const en = (text.replace(/[\u4e00-\u9fa5]/g, ' ').match(/[a-zA-Z0-9]+/g) || []).length;
@@ -116,7 +119,7 @@
       : createdAt;
     return {
       id,
-      title: deriveTitle(content),
+      title: (typeof record?.title === 'string' && record.title.trim()) ? record.title.trim().slice(0, 80) : deriveTitle(content),
       excerpt: deriveExcerpt(content),
       content,
       theme: (typeof record?.theme === 'string' && record.theme.trim()) ? record.theme.trim() : 'default',
@@ -126,12 +129,16 @@
     };
   }
 
-  // ─── IndexedDB 持久化（支持不可用时静默回退到内存列表） ───
+  // ─── IndexedDB 持久化（仅在无 indexedDB 全局对象时使用内存兜底；浏览器内 IDB 失败必须显式报错） ───
   let dbPromise = null;
   let memoryFallback = null;
 
+  function hasIndexedDB() {
+    return typeof indexedDB !== 'undefined' && indexedDB !== null;
+  }
+
   function openDb() {
-    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    if (!hasIndexedDB()) return Promise.resolve(null);
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve) => {
       try {
@@ -143,8 +150,17 @@
             store.createIndex('updatedAt', 'updatedAt', { unique: false });
           }
         };
-        req.onsuccess = () => resolve(req.result);
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => { dbPromise = null; };
+          db.onversionchange = () => {
+            try { db.close(); } catch {}
+            dbPromise = null;
+          };
+          resolve(db);
+        };
         req.onerror = () => { dbPromise = null; resolve(null); };
+        req.onblocked = () => { dbPromise = null; resolve(null); };
       } catch {
         dbPromise = null;
         resolve(null);
@@ -155,13 +171,13 @@
 
   async function listDocs(options = {}) {
     const strict = Boolean(options && options.strict);
-    if (typeof indexedDB === 'undefined') {
+    if (!hasIndexedDB()) {
       return filterAndSortDocs(memoryFallback || []);
     }
     const db = await openDb();
     if (!db) {
       if (strict) throw new Error('无法打开多文档草稿库 (IndexedDB)');
-      return filterAndSortDocs(memoryFallback || []);
+      return [];
     }
     return new Promise((resolve, reject) => {
       try {
@@ -172,7 +188,12 @@
           if (strict) reject(req.error || new Error('读取多文档草稿库失败'));
           else resolve([]);
         };
+        tx.onabort = () => {
+          if (strict) reject(tx.error || new Error('读取多文档草稿库事务中止'));
+          else resolve([]);
+        };
       } catch (err) {
+        if (err && err.name === 'InvalidStateError') dbPromise = null;
         if (strict) reject(err);
         else resolve([]);
       }
@@ -181,20 +202,39 @@
 
   async function saveDoc(record) {
     const clean = normalizeDocRecord(record);
-    const db = await openDb();
-    if (!db) {
+    if (!hasIndexedDB()) {
+      const existing = (memoryFallback || []).find((d) => d.id === clean.id);
+      if (existing && !record?.createdAt) clean.createdAt = existing.createdAt;
       memoryFallback = (memoryFallback || []).filter((d) => d.id !== clean.id);
       memoryFallback.push(clean);
       return clean;
     }
-    return new Promise((resolve) => {
+    const db = await openDb();
+    if (!db) {
+      throw new Error('无法打开多文档草稿库 (IndexedDB)');
+    }
+    return new Promise((resolve, reject) => {
       try {
         const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).put(clean);
+        const store = tx.objectStore(STORE_NAME);
+        if (!record?.createdAt) {
+          const getReq = store.get(clean.id);
+          getReq.onsuccess = () => {
+            if (getReq.result && Number.isFinite(Number(getReq.result.createdAt))) {
+              clean.createdAt = Number(getReq.result.createdAt);
+            }
+            store.put(clean);
+          };
+          getReq.onerror = () => store.put(clean);
+        } else {
+          store.put(clean);
+        }
         tx.oncomplete = () => resolve(clean);
-        tx.onerror = () => resolve(clean);
-      } catch {
-        resolve(clean);
+        tx.onerror = () => reject(tx.error || new Error('写入多文档草稿库失败'));
+        tx.onabort = () => reject(tx.error || new Error('写入多文档草稿库事务中止'));
+      } catch (err) {
+        if (err && err.name === 'InvalidStateError') dbPromise = null;
+        reject(err);
       }
     });
   }
@@ -214,7 +254,7 @@
       }
     }
     const normalized = filterAndSortDocs([...byId.values()]);
-    if (typeof indexedDB === 'undefined') {
+    if (!hasIndexedDB()) {
       memoryFallback = normalized.slice();
       return normalized;
     }
@@ -234,25 +274,31 @@
         tx.onerror = () => reject(tx.error || new Error('写入多文档草稿库失败'));
         tx.onabort = () => reject(tx.error || new Error('写入多文档草稿库事务中止'));
       } catch (err) {
+        if (err && err.name === 'InvalidStateError') dbPromise = null;
         reject(err);
       }
     });
   }
 
   async function deleteDoc(id) {
-    const db = await openDb();
-    if (!db) {
+    if (!hasIndexedDB()) {
       memoryFallback = (memoryFallback || []).filter((d) => d.id !== id);
       return true;
     }
-    return new Promise((resolve) => {
+    const db = await openDb();
+    if (!db) {
+      throw new Error('无法打开多文档草稿库 (IndexedDB)');
+    }
+    return new Promise((resolve, reject) => {
       try {
         const tx = db.transaction(STORE_NAME, 'readwrite');
         tx.objectStore(STORE_NAME).delete(id);
         tx.oncomplete = () => resolve(true);
-        tx.onerror = () => resolve(false);
-      } catch {
-        resolve(false);
+        tx.onerror = () => reject(tx.error || new Error('删除多文档草稿失败'));
+        tx.onabort = () => reject(tx.error || new Error('删除多文档草稿事务中止'));
+      } catch (err) {
+        if (err && err.name === 'InvalidStateError') dbPromise = null;
+        reject(err);
       }
     });
   }

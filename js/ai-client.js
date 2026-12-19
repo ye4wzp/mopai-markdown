@@ -57,15 +57,35 @@ const aiClient = (() => {
     },
   };
 
+  function isLoopbackHost(hostname) {
+    const h = String(hostname || '').toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  }
+
   function resolveEndpoint(base) {
     const clean = (base || '').trim().replace(/\/+$/, '');
     if (!clean) return '';
-    return clean.endsWith('/chat/completions') ? clean : clean + '/chat/completions';
+    let u;
+    try { u = new URL(clean); } catch {
+      throw new Error('自定义 API Base URL 格式无效，请填写完整的 https:// 地址');
+    }
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLoopbackHost(u.hostname))) {
+      throw new Error('自定义 API Base URL 仅允许 https://（本机 localhost/127.0.0.1 可用 http://）');
+    }
+    const normalized = u.toString().replace(/\/+$/, '');
+    return normalized.endsWith('/chat/completions') ? normalized : normalized + '/chat/completions';
+  }
+
+  function redactErrorText(str) {
+    return String(str || '')
+      .replace(/Bearer\s+[A-Za-z0-9._~+/-]+/gi, 'Bearer [REDACTED]')
+      .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-[REDACTED]')
+      .slice(0, 300);
   }
 
   async function httpError(resp, p) {
     let detail = '';
-    try { const d = await resp.json(); detail = d.error?.message || d.message || ''; } catch {}
+    try { const d = await resp.json(); detail = redactErrorText(d?.error?.message || d?.message || ''); } catch {}
     const tail = detail ? '：' + detail : '';
     if (resp.status === 401 || resp.status === 403) return `${p.name} Key 无效或无权限${tail}`;
     if (resp.status === 404) return `${p.name} 找不到该模型或接口路径，请检查模型名与 Base URL${tail}`;
@@ -73,9 +93,13 @@ const aiClient = (() => {
     return `${p.name} 返回错误 ${resp.status}${tail}`;
   }
 
+  const MAX_TOOL_CALL_INDEX = 64;
+  const MAX_SSE_BUFFER_CHARS = 2 * 1024 * 1024;
+  const MAX_RESPONSE_TEXT_CHARS = 1024 * 1024;
+
   // 流式对话。onDelta(fullText) 每收到一段增量调用一次；返回 { text, toolCalls }
   async function chatStream({ provider, key, model, baseUrl, messages, tools, onDelta, signal }) {
-    const p = PROVIDERS[provider];
+    const p = Object.prototype.hasOwnProperty.call(PROVIDERS, provider) ? PROVIDERS[provider] : null;
     if (!p) throw new Error('未知服务商：' + provider);
 
     const endpoint = resolveEndpoint(p.customBase ? baseUrl : p.base);
@@ -89,6 +113,7 @@ const aiClient = (() => {
     try {
       resp = await fetch(endpoint, {
         method: 'POST',
+        credentials: 'omit',
         headers,
         body: JSON.stringify({
           model: model || p.defaultModel,
@@ -107,11 +132,14 @@ const aiClient = (() => {
       throw new Error(`无法连接 ${p.name}${hint}`);
     }
     if (!resp.ok) throw new Error(await httpError(resp, p));
+    if (!resp.body || typeof resp.body.getReader !== 'function') {
+      throw new Error(`${p.name} 未返回可读的流式响应体`);
+    }
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buf = '', text = '';
-    const toolCalls = [];
+    const toolCallMap = new Map();
 
     const consumeLine = (line) => {
       const s = line.trim();
@@ -119,15 +147,29 @@ const aiClient = (() => {
       const payload = s.slice(5).trim();
       if (!payload || payload === '[DONE]') return;
       let delta;
-      try { delta = JSON.parse(payload).choices?.[0]?.delta; } catch { return; }
-      if (!delta) return;
-      if (delta.content) { text += delta.content; onDelta?.(text); }
-      // tool_call 在流式下按 index 分片下发，需增量拼装
-      for (const tc of delta.tool_calls || []) {
-        const slot = toolCalls[tc.index] ??= { id: '', name: '', args: '' };
-        if (tc.id) slot.id = tc.id;
-        if (tc.function?.name) slot.name += tc.function.name;
-        if (tc.function?.arguments) slot.args += tc.function.arguments;
+      try { delta = JSON.parse(payload)?.choices?.[0]?.delta; } catch { return; }
+      if (!delta || typeof delta !== 'object') return;
+      if (typeof delta.content === 'string' && text.length < MAX_RESPONSE_TEXT_CHARS) {
+        text += delta.content.slice(0, MAX_RESPONSE_TEXT_CHARS - text.length);
+        onDelta?.(text);
+      }
+      // tool_call 在流式下按整数 index 分片下发，使用 Map 防止 __proto__ 污染与稀疏数组 OOM
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          if (!tc || typeof tc !== 'object') continue;
+          const idx = tc.index;
+          if (!Number.isInteger(idx) || idx < 0 || idx >= MAX_TOOL_CALL_INDEX) continue;
+          let slot = toolCallMap.get(idx);
+          if (!slot) {
+            slot = { id: '', name: '', args: '' };
+            toolCallMap.set(idx, slot);
+          }
+          if (typeof tc.id === 'string' && tc.id) slot.id = tc.id;
+          if (typeof tc.function?.name === 'string') slot.name += tc.function.name;
+          if (typeof tc.function?.arguments === 'string' && slot.args.length < MAX_RESPONSE_TEXT_CHARS) {
+            slot.args += tc.function.arguments.slice(0, MAX_RESPONSE_TEXT_CHARS - slot.args.length);
+          }
+        }
       }
     };
 
@@ -135,13 +177,20 @@ const aiClient = (() => {
       const { done, value } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
+      if (buf.length > MAX_SSE_BUFFER_CHARS) {
+        try { await reader.cancel(); } catch {}
+        throw new Error(`${p.name} 流式响应单行超过大小限制`);
+      }
       const lines = buf.split('\n');
       buf = lines.pop();
       for (const line of lines) consumeLine(line);
     }
     if (buf.trim()) consumeLine(buf);
 
-    return { text, toolCalls: toolCalls.filter(Boolean) };
+    const toolCalls = [...toolCallMap.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, slot]) => slot);
+    return { text, toolCalls };
   }
 
   return { PROVIDERS, resolveEndpoint, chatStream };

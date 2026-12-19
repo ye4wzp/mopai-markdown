@@ -237,6 +237,55 @@
     return Math.max(0, hi);
   }
 
+  // 线性 O(n) 遮罩多反引号行内代码片段，避免正则回溯并支持 ``a `b` c``
+  function maskInlineCodeSpans(text) {
+    const out = text.split('');
+    const len = out.length;
+    let i = 0;
+    while (i < len) {
+      if (out[i] !== '`') { i++; continue; }
+      let tickLen = 0;
+      while (i + tickLen < len && out[i + tickLen] === '`') tickLen++;
+      let j = i + tickLen;
+      let found = -1;
+      while (j < len && out[j] !== '\n') {
+        if (out[j] === '`') {
+          let closeLen = 0;
+          while (j + closeLen < len && out[j + closeLen] === '`') closeLen++;
+          if (closeLen === tickLen) { found = j + closeLen; break; }
+          j += closeLen;
+        } else {
+          j++;
+        }
+      }
+      if (found !== -1) {
+        for (let k = i; k < found; k++) {
+          if (out[k] !== '\n' && out[k] !== '\r') out[k] = ' ';
+        }
+        i = found;
+      } else {
+        i += tickLen;
+      }
+    }
+    return out.join('');
+  }
+
+  function countFencedCodeBlocks(markdown) {
+    const lines = String(markdown || '').split('\n');
+    let count = 0;
+    let fence = null;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!fence) {
+        const open = trimmed.match(/^(`{3,}|~{3,})/);
+        if (open) { fence = { ch: open[1][0], len: open[1].length }; count++; }
+      } else if (trimmed.length >= fence.len && trimmed === fence.ch.repeat(trimmed.length)) {
+        fence = null;
+      }
+    }
+    return count;
+  }
+
   function maskNonProse(markdown) {
     const text = String(markdown || '');
     const chars = text.split('');
@@ -267,19 +316,18 @@
         }
       } else {
         maskRange(offset, offset + line.length);
-        const closeRe = new RegExp('^' + fenceChar + '{' + fenceLen + ',}\\s*$');
-        if (closeRe.test(trimmed)) inFence = false;
+        if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) inFence = false;
       }
       offset += line.length + 1;
     }
 
-    let masked = chars.join('');
+    let masked = maskInlineCodeSpans(chars.join(''));
     const inlineMaskPatterns = [
-      /`[^`\n]+`/g,
-      /!\[[^\]]*\]\([^)]*\)/g,
-      /\]\([^)]*\)/g,
-      /https?:\/\/[^\s)>"']+/g,
-      /<[^>]+>/g,
+      /!\[[^[\]]*\]\([^()]*\)/g,
+      /\]\([^()]*\)/g,
+      /https?:\/\/[^\s)>"'\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/g,
+      /<!--[\s\S]*?-->/g,
+      /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?\/?>/g,
     ];
     for (const re of inlineMaskPatterns) {
       masked = masked.replace(re, (m) => m.replace(/[^\r\n]/g, ' '));
@@ -308,14 +356,20 @@
   }
 
   // ─── 冻结事实提取与改写后保真核验（参考 shuorenhua & qu-ai-wei） ───
-  function extractFrozenAnchors(markdown) {
+  const NUM_ANCHOR_RE = /(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?:\s*(?:%|‰|倍|次|个|条|项|件|万|亿|千|百|元|美元|天|小时|分钟|秒|ms|s|px|KB|MB|GB|TB|年|月|日|周))(?![A-Za-z0-9])/gi;
+  const URL_ANCHOR_RE = /https?:\/\/[^\s)>'"\]\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+/g;
+
+  function escapeRe(s) {
+    return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function extractFrozenAnchors(markdown, premasked = null) {
     const raw = String(markdown || '');
-    const masked = maskNonProse(raw);
+    const masked = premasked !== null ? premasked : maskNonProse(raw);
     const anchors = new Set();
 
-    // 1. 关键数字 + 单位 / 百分比 / 耗时 / 倍数（跳过纯序号行首 1. 2.）
-    const numRe = /(?<![A-Za-z0-9.])\d+(?:\.\d+)?(?:\s*(?:%|‰|倍|次|个|条|项|件|万|亿|千|百|元|美元|天|小时|分钟|秒|ms|s|px|KB|MB|GB|TB|年|月|日|周))(?![A-Za-z0-9])/gi;
-    for (const m of masked.matchAll(numRe)) {
+    // 1. 关键数字 + 单位 / 百分比 / 耗时 / 倍数
+    for (const m of masked.matchAll(NUM_ANCHOR_RE)) {
       anchors.add(m[0].replace(/\s+/g, ''));
     }
 
@@ -325,35 +379,54 @@
       anchors.add(m[0]);
     }
 
-    // 3. 外链 URL（从原文提取）
-    for (const m of raw.matchAll(/https?:\/\/[^\s)>'"\]]+/g)) {
+    // 3. 外链 URL（排除中文标点）
+    for (const m of raw.matchAll(URL_ANCHOR_RE)) {
       anchors.add(m[0]);
     }
 
-    // 4. 围栏代码块数量
-    const fenceCount = (raw.match(/^\s*(`{3,}|~{3,})/gm) || []).length >> 1;
+    // 4. 本地图库占位符 img:<id>
+    for (const m of raw.matchAll(/img:[A-Za-z0-9_-]+/g)) {
+      anchors.add(m[0]);
+    }
+
+    // 5. 围栏代码块数量（按行追踪嵌套围栏）
+    const fenceCount = countFencedCodeBlocks(raw);
+    const allItems = [...anchors];
 
     return {
-      items: [...anchors].slice(0, 24),
+      items: allItems.slice(0, 24),
+      totalFound: allItems.length,
+      truncated: allItems.length > 24,
       fenceCount,
     };
   }
 
   function verifyFidelity(beforeText, afterText) {
     const beforeAnchors = extractFrozenAnchors(beforeText);
-    const afterNorm = String(afterText || '').replace(/\s+/g, '');
     const afterRaw = String(afterText || '');
+    const afterMasked = maskNonProse(afterRaw);
     const missing = [];
     for (const item of beforeAnchors.items) {
-      const needle = item.startsWith('http') ? item : item.replace(/\s+/g, '');
-      const hay = item.startsWith('http') ? afterRaw : afterNorm;
-      if (!hay.includes(needle)) missing.push(item);
+      if (item.startsWith('http') || item.startsWith('img:')) {
+        if (!afterRaw.includes(item)) missing.push(item);
+      } else if (/^\d/.test(item)) {
+        // 数字+单位使用严格边界且单位大小写不敏感（防止 10% 误匹配 110%，同时允许 100MB -> 100mb）
+        const numMatch = item.match(/^(\d+(?:\.\d+)?)(.+)$/);
+        if (numMatch) {
+          const boundaryRe = new RegExp(`(?<![A-Za-z0-9.])${escapeRe(numMatch[1])}\\s*${escapeRe(numMatch[2])}(?![A-Za-z0-9])`, 'i');
+          if (!boundaryRe.test(afterMasked)) missing.push(item);
+        }
+      } else {
+        if (!afterMasked.includes(item)) missing.push(item);
+      }
     }
-    const afterFences = (afterRaw.match(/^\s*(`{3,}|~{3,})/gm) || []).length >> 1;
+    const afterFences = countFencedCodeBlocks(afterRaw);
     const codeBlockLost = afterFences < beforeAnchors.fenceCount;
 
     return {
       total: beforeAnchors.items.length,
+      totalFound: beforeAnchors.totalFound,
+      truncated: beforeAnchors.truncated,
       missing,
       codeBlockLost,
       ok: missing.length === 0 && !codeBlockLost,
@@ -388,6 +461,8 @@
     const maskedLines = masked.split('\n');
     const lineStarts = buildLineIndex(raw);
 
+    const strippedBodyLines = maskedLines.filter((l) => !/^\s*#{1,6}\s+/.test(l)).join('\n');
+    const plainWithNewlines = stripMarkdownSyntaxForStats(strippedBodyLines);
     const plainText = stripMarkdownSyntaxForStats(masked).replace(/\s+/g, ' ').trim();
     const proseChars = plainText.replace(/\s+/g, '').length;
 
@@ -442,23 +517,38 @@
     runRules('staged_runup', STAGED_RUNUP_RULES);
     runRules('chatbot_meta', CHATBOT_META_RULES);
 
-    // 机械「首先/其次/最后」或「第一/第二/第三」序列
-    const seqMatches = [...masked.matchAll(/(?:首先|其次|再次|最后|第一|第二|第三)[，,、：:\s]/g)];
-    const seqSet = new Set(seqMatches.map((m) => m[0].slice(0, 2)));
-    const hasFirstSeq = seqSet.has('首先') && seqSet.has('其次') && (seqSet.has('最后') || seqSet.has('再次'));
-    const hasNumSeq = seqSet.has('第一') && seqSet.has('第二') && seqSet.has('第三');
-    if (hasFirstSeq || hasNumSeq) {
-      const firstHit = seqMatches[0];
-      const line = offsetToLine(lineStarts, firstHit.index);
+    // 机械「首先/其次/最后」或「第一/第二/第三」序列（分别记录并指向各自首个命中）
+    const firstSeqMatches = [...masked.matchAll(/(?:首先|其次|再次|最后)[，,、：:\s]/g)];
+    const firstSeqSet = new Set(firstSeqMatches.map((m) => m[0].slice(0, 2)));
+    if (firstSeqSet.has('首先') && firstSeqSet.has('其次') && (firstSeqSet.has('最后') || firstSeqSet.has('再次'))) {
+      const hit = firstSeqMatches[0];
+      const line = offsetToLine(lineStarts, hit.index);
       pushIssue({
         category: 'formulaic_syntax',
         severity: 'high',
-        label: hasFirstSeq ? '「首先/其次/最后」机械多段论' : '「第一/第二/第三」模板枚举',
-        match: firstHit[0].trim(),
+        label: '「首先/其次/最后」机械多段论',
+        match: hit[0].trim(),
         line,
-        start: firstHit.index,
-        end: firstHit.index + firstHit[0].length,
-        snippet: extractSnippet(lines, line, firstHit[0].trim()),
+        start: hit.index,
+        end: hit.index + hit[0].length,
+        snippet: extractSnippet(lines, line, hit[0].trim()),
+        suggestion: '打散顺序连接词，直接按逻辑因果或轻重缓急推进。',
+      });
+    }
+    const numSeqMatches = [...masked.matchAll(/(?:第一|第二|第三)[，,、：:\s]/g)];
+    const numSeqSet = new Set(numSeqMatches.map((m) => m[0].slice(0, 2)));
+    if (numSeqSet.has('第一') && numSeqSet.has('第二') && numSeqSet.has('第三')) {
+      const hit = numSeqMatches[0];
+      const line = offsetToLine(lineStarts, hit.index);
+      pushIssue({
+        category: 'formulaic_syntax',
+        severity: 'high',
+        label: '「第一/第二/第三」模板枚举',
+        match: hit[0].trim(),
+        line,
+        start: hit.index,
+        end: hit.index + hit[0].length,
+        snippet: extractSnippet(lines, line, hit[0].trim()),
         suggestion: '打散顺序连接词，直接按逻辑因果或轻重缓急推进。',
       });
     }
@@ -601,7 +691,7 @@
     }
 
     // 10. 句长节奏突发性（Burstiness CV）与滑动窗口 MATTR 词丰度
-    const sentences = plainText
+    const sentences = plainWithNewlines
       .split(/[。！？!?]+|\n+/)
       .map((s) => s.replace(/\s+/g, '').trim())
       .filter((s) => s.length >= 6);
@@ -637,7 +727,7 @@
     const normFactor = Math.max(1, proseChars / 450);
     const dimScores = {};
     let totalScore = 0;
-    const fixedDims = new Set(['burstiness_rhythm', 'heading_echo', 'bold_list_slop', 'repeated_pattern']);
+    const fixedDims = new Set(['burstiness_rhythm', 'heading_echo', 'bold_list_slop', 'repeated_pattern', 'punctuation_tics']);
 
     for (const [key, spec] of Object.entries(DIMENSIONS)) {
       const dimIssues = issues.filter((it) => it.category === key);
@@ -665,7 +755,8 @@
     const sevRank = { high: 0, medium: 1, low: 2 };
     issues.sort((a, b) => (sevRank[a.severity] - sevRank[b.severity]) || (a.line - b.line));
 
-    const frozen = extractFrozenAnchors(raw);
+    const frozen = extractFrozenAnchors(raw, masked);
+    const cleanableCount = quickCleanLocal(raw).removed;
 
     return {
       score,
@@ -677,32 +768,57 @@
       burstinessCv,
       lexicalDiversity,
       frozenCount: frozen.items.length,
+      frozenTotal: frozen.totalFound,
       dimensions: dimScores,
       issues,
-      cleanableCount: issues.filter((i) => i.cleanable).length,
+      cleanableCount,
     };
   }
 
-  // ─── 一键本地无损清理（仅清 100% 安全的 AI 客服/汇报开场与结尾残余，自动跳过代码块） ───
+  // ─── 一键本地无损清理（仅清 100% 安全的独立 AI 客服/汇报开场与结尾行，自动跳过 frontmatter 与代码块） ───
+  function isSafeChatbotBoilerplateLine(line) {
+    const trimmed = String(line || '').trim();
+    if (!trimmed || trimmed.length > 48) return false;
+    // 含数字/百分号/链接/代码块标记的行大概率夹带真实业务正文，绝不整行删除
+    if (/\d|https?:\/\/|`|img:/.test(trimmed)) return false;
+    const openingRes = [
+      /^(?:(?:好的|当然可以|没问题|明白了|收到)[，,！!\s]*){1,3}(?:以下|下面|接下来|我来|为您|这是)[^。！？\n]{0,28}[：:]\s*$/,
+      /^大家好[，,]\s*(?:下面|今天)我来给大家(?:详细)?(?:汇报|介绍|分享)[^。\n]{0,24}[。！!]?\s*$/,
+    ];
+    const closingRes = [
+      /^希望(?:这|以上|本文|这些)(?:内容|建议|回答)?(?:能够?)?(?:帮到您|帮到你|对您有所帮助|对你有所帮助|有所启发)[。！!]?\s*$/,
+      /^如果您还有(?:任何|其他)(?:问题|疑问|需求)[，,]?\s*(?:欢迎|请)?(?:随时)?(?:告诉我|提问|询问|咨询|联系我|联系|补充|指出)[。！!]?\s*$/,
+      /^以上就是[^。\n]{0,16}(?:全部|所有)(?:内容|进展|分享)[，,]?\s*(?:感谢大家的?(?:关注|阅读|观看|支持))[！!。]?\s*$/,
+    ];
+    return openingRes.some((re) => re.test(trimmed)) || closingRes.some((re) => re.test(trimmed));
+  }
+
   function quickCleanLocal(markdown) {
     const raw = String(markdown || '');
     const hadTrailingNewline = raw.endsWith('\n');
     const lines = raw.split('\n');
-    const safeLineRes = [
-      /^\s*(?:(?:好的|当然可以|没问题|明白了|收到)[，,！!\s]*){1,3}(?:以下|下面|接下来|我来|为您|这是)[^\n]*$/,
-      /^\s*大家好[，,]\s*(?:下面|今天)我来给大家(?:详细)?(?:汇报|介绍|分享)[^\n]*$/,
-      /^\s*希望(?:这|以上|本文|这些)(?:内容|建议|回答)?(?:能够?)?(?:帮到您|帮到你|对您有所帮助|对你有所帮助|有所启发)[。！!]?\s*$/,
-      /^\s*如果您还有(?:任何|其他)(?:问题|疑问|需求)[^\n]*[。！!]?\s*$/,
-      /^\s*以上就是[^。\n]{0,16}(?:全部|所有)(?:内容|进展|分享)[，,]?\s*(?:感谢大家的?(?:关注|阅读|观看|支持))[！!。]?\s*$/,
-    ];
+
+    // 跳过头部 YAML frontmatter
+    let fmEndIdx = -1;
+    if (lines[0]?.replace(/\r$/, '') === '---') {
+      for (let i = 1; i < lines.length; i++) {
+        if (lines[i].replace(/\r$/, '') === '---') { fmEndIdx = i; break; }
+      }
+    }
 
     let inFence = false;
     let fenceChar = '';
     let fenceLen = 0;
     let removed = 0;
+    let skipFollowingBlank = false;
     const kept = [];
 
-    for (const line of lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (i <= fmEndIdx) {
+        kept.push(line);
+        continue;
+      }
       const trimmed = line.trim();
       if (!inFence) {
         const open = trimmed.match(/^(`{3,}|~{3,})/);
@@ -710,22 +826,31 @@
           inFence = true;
           fenceChar = open[1][0];
           fenceLen = open[1].length;
+          skipFollowingBlank = false;
           kept.push(line);
           continue;
         }
       } else {
         kept.push(line);
-        if (new RegExp('^' + fenceChar + '{' + fenceLen + ',}\\s*$').test(trimmed)) {
+        if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) {
           inFence = false;
         }
         continue;
       }
 
-      if (safeLineRes.some((re) => re.test(line))) removed++;
-      else kept.push(line);
+      if (isSafeChatbotBoilerplateLine(line)) {
+        removed++;
+        skipFollowingBlank = true;
+      } else if (skipFollowingBlank && trimmed === '') {
+        // 仅折叠紧邻被删行的多余空行，绝不改动代码块内的连续空行
+        skipFollowingBlank = false;
+      } else {
+        skipFollowingBlank = false;
+        kept.push(line);
+      }
     }
 
-    const joined = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    const joined = kept.join('\n').replace(/^\n+|\n+$/g, '');
     return { text: joined + (hadTrailingNewline && joined ? '\n' : ''), removed };
   }
 
@@ -790,54 +915,80 @@
   }
 
   function sanitizeRewriteOutput(rawOutput, originalText) {
-    let out = String(rawOutput || '').trim();
-    const fence = out.match(/^```(?:markdown|md)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i);
-    if (fence) out = fence[1].trim();
+    let out = String(rawOutput || '').replace(/\r\n/g, '\n').trim();
+    const outLines = out.split('\n');
+    // 仅当第 0 行开启的 markdown/md/纯围栏在最后一行才闭合（中间无提前闭合）且原文自身不是同样围栏包裹时，才剥离外层围栏
+    if (outLines.length >= 2) {
+      const openMatch = outLines[0].match(/^(`{3,})(?:markdown|md)?\s*$/i);
+      const origTrim = String(originalText || '').trim();
+      if (openMatch && !origTrim.startsWith(openMatch[1])) {
+        const fenceLen = openMatch[1].length;
+        const closeLine = outLines[outLines.length - 1].trim();
+        const isClosedAtEnd = closeLine.length >= fenceLen && closeLine === '`'.repeat(closeLine.length);
+        let closedEarly = false;
+        if (isClosedAtEnd) {
+          for (let i = 1; i < outLines.length - 1; i++) {
+            const t = outLines[i].trim();
+            if (t.length >= fenceLen && t === '`'.repeat(t.length)) {
+              closedEarly = true;
+              break;
+            }
+          }
+          if (!closedEarly) {
+            out = outLines.slice(1, -1).join('\n').trim();
+          }
+        }
+      }
+    }
     const origFm = String(originalText || '').match(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
     if (origFm && !/^---\r?\n/.test(out)) {
-      out = origFm[0] + '\n' + out;
+      const fmBlock = origFm[0].replace(/\r\n/g, '\n');
+      out = fmBlock + (fmBlock.endsWith('\n') ? '' : '\n') + '\n' + out;
     }
     return out;
   }
 
-  // ─── 零依赖行级 LCS Diff（供改前/改后可视化确认） ───
+  // ─── 零依赖行级 LCS Diff（先剥离公共前后缀 + 归一化 CRLF，再按阈值启用 LCS） ───
   function computeLineDiff(beforeText, afterText) {
-    const a = String(beforeText || '').split('\n');
-    const b = String(afterText || '').split('\n');
+    const a = String(beforeText || '').replace(/\r\n/g, '\n').split('\n');
+    const b = String(afterText || '').replace(/\r\n/g, '\n').split('\n');
     const m = a.length;
     const n = b.length;
 
-    if (m * n > 120000) {
-      let head = 0;
-      while (head < m && head < n && a[head] === b[head]) head++;
-      let tail = 0;
-      while (tail < m - head && tail < n - head && a[m - 1 - tail] === b[n - 1 - tail]) tail++;
-      const rows = [];
-      for (let i = 0; i < head; i++) rows.push({ type: 'same', text: a[i] });
-      for (let i = head; i < m - tail; i++) rows.push({ type: 'del', text: a[i] });
-      for (let j = head; j < n - tail; j++) rows.push({ type: 'add', text: b[j] });
-      for (let i = m - tail; i < m; i++) rows.push({ type: 'same', text: a[i] });
-      return summarizeDiff(rows);
-    }
+    let head = 0;
+    while (head < m && head < n && a[head] === b[head]) head++;
+    let tail = 0;
+    while (tail < m - head && tail < n - head && a[m - 1 - tail] === b[n - 1 - tail]) tail++;
 
-    const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
-    for (let i = m - 1; i >= 0; i--) {
-      for (let j = n - 1; j >= 0; j--) {
-        dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-      }
-    }
-
+    const midA = a.slice(head, m - tail);
+    const midB = b.slice(head, n - tail);
     const rows = [];
-    let i = 0;
-    let j = 0;
-    while (i < m && j < n) {
-      if (a[i] === b[j]) { rows.push({ type: 'same', text: a[i] }); i++; j++; }
-      else if (dp[i + 1][j] >= dp[i][j + 1]) rows.push({ type: 'del', text: a[i++] });
-      else rows.push({ type: 'add', text: b[j++] });
-    }
-    while (i < m) rows.push({ type: 'del', text: a[i++] });
-    while (j < n) rows.push({ type: 'add', text: b[j++] });
+    for (let i = 0; i < head; i++) rows.push({ type: 'same', text: a[i] });
 
+    if (midA.length * midB.length > 120000) {
+      for (const line of midA) rows.push({ type: 'del', text: line });
+      for (const line of midB) rows.push({ type: 'add', text: line });
+    } else if (midA.length > 0 || midB.length > 0) {
+      const mm = midA.length;
+      const nn = midB.length;
+      const dp = Array.from({ length: mm + 1 }, () => new Uint16Array(nn + 1));
+      for (let i = mm - 1; i >= 0; i--) {
+        for (let j = nn - 1; j >= 0; j--) {
+          dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < mm && j < nn) {
+        if (midA[i] === midB[j]) { rows.push({ type: 'same', text: midA[i] }); i++; j++; }
+        else if (dp[i + 1][j] >= dp[i][j + 1]) rows.push({ type: 'del', text: midA[i++] });
+        else rows.push({ type: 'add', text: midB[j++] });
+      }
+      while (i < mm) rows.push({ type: 'del', text: midA[i++] });
+      while (j < nn) rows.push({ type: 'add', text: midB[j++] });
+    }
+
+    for (let i = m - tail; i < m; i++) rows.push({ type: 'same', text: a[i] });
     return summarizeDiff(rows);
   }
 
@@ -866,28 +1017,31 @@
       else { flushSame(); compact.push(r); }
     }
     flushSame();
-    return { rows, compact, added, removed, changed: added > 0 || removed > 0 };
+    const MAX_COMPACT_ROWS = 500;
+    const capped = compact.length > MAX_COMPACT_ROWS
+      ? [
+          ...compact.slice(0, MAX_COMPACT_ROWS),
+          { type: 'fold', count: compact.length - MAX_COMPACT_ROWS, text: `… 差异较长，已折叠其余 ${compact.length - MAX_COMPACT_ROWS} 行 …` },
+        ]
+      : compact;
+    return { rows, compact: capped, added, removed, changed: added > 0 || removed > 0 };
   }
 
   // ─── 提取纯正文供外部检测器（如腾讯朱雀网页版）免干扰检测 ───
-  // 自动剥离 YAML frontmatter、代码块、行内代码、图片/URL 与 Markdown 标记符号
   function extractPlainTextForDetector(markdown) {
     const raw = String(markdown || '');
-    const stripped = raw
-      .replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
-      .replace(/```[\s\S]*?```/g, '\n')
-      .replace(/~~~[\s\S]*?~~~/g, '\n')
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-      .replace(/`[^`\n]+`/g, '')
+    const stripped = maskNonProse(raw)
       .replace(/^:::\w*.*$/gm, '')
       .replace(/^#{1,6}\s+/gm, '')
       .replace(/^\s*>\s?/gm, '')
       .replace(/^\s*(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?/gm, '')
       .replace(/^\s*[-*_]{3,}\s*$/gm, '')
-      .replace(/<[^>]+>/g, '')
+      .replace(/\[([^[\]]+)\]/g, '$1')
       .replace(/[*_~]/g, '')
-      .replace(/[ \t]+\n/g, '\n')
+      .replace(/img:[A-Za-z0-9_-]+/g, '')
+      .split('\n')
+      .map((l) => l.trimEnd())
+      .join('\n')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
     return stripped;
@@ -905,7 +1059,7 @@
     selEnd = 0,
   } = {}) {
     const cur = String(currentDoc ?? '');
-    if (proposalDocId && currentDocId && proposalDocId !== currentDocId) {
+    if ((proposalDocId || currentDocId) && proposalDocId !== currentDocId) {
       return {
         ok: false,
         reason: 'doc-switched',

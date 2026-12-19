@@ -79,13 +79,13 @@
   };
 
   function escapeHtml(str) {
-    return String(str || '').replace(/[&<>"]/g, (ch) => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;',
+    return String(str || '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
     }[ch]));
   }
 
   function resolveTheme(styleKey, accent) {
-    const base = CARD_THEMES[styleKey] || CARD_THEMES.ink_paper;
+    const base = Object.prototype.hasOwnProperty.call(CARD_THEMES, styleKey) ? CARD_THEMES[styleKey] : CARD_THEMES.ink_paper;
     const primary = /^#[0-9a-fA-F]{6}$/.test(accent || '') ? accent : '#4f6ef7';
     const primaryBg = primary + '16';
     return {
@@ -103,33 +103,47 @@
     if (clone.nodeType !== 1) return clone;
     const tag = clone.tagName.toLowerCase();
 
-    const applyTree = (el) => {
+    const applyTree = (el, inInfoCard = false) => {
       const k = el.tagName.toLowerCase();
+      const isInfoCard = el.hasAttribute('data-info-card');
+      if (isInfoCard) {
+        el.style.fontSize = '12.5px';
+        el.style.lineHeight = '1.65';
+        el.style.padding = '10px 12px';
+        el.style.margin = '8px 0';
+        Array.from(el.children).forEach((child) => applyTree(child, true));
+        return;
+      }
+      // 信息卡片内部保留原有深色语义色（避免在 cyber_ink 暗黑风格下白字落浅底）
+      const cardTextColor = inInfoCard ? 'inherit' : t.textColor;
+      const cardAccentColor = inInfoCard ? 'inherit' : t.accent;
       if (k === 'h1') {
-        el.setAttribute('style', `margin: 0 0 10px; font-size: 19px; font-weight: 800; line-height: 1.35; color: ${t.textColor};`);
+        el.setAttribute('style', `margin: 0 0 10px; font-size: 19px; font-weight: 800; line-height: 1.35; color: ${cardTextColor};`);
       } else if (k === 'h2') {
-        el.setAttribute('style', `margin: 12px 0 8px; font-size: 16px; font-weight: 700; line-height: 1.4; color: ${t.textColor}; border-left: 3px solid ${t.accent}; padding-left: 8px;`);
+        el.setAttribute('style', `margin: 12px 0 8px; font-size: 16px; font-weight: 700; line-height: 1.4; color: ${cardTextColor}; border-left: 3px solid ${cardAccentColor}; padding-left: 8px;`);
       } else if (k === 'h3' || k === 'h4') {
-        el.setAttribute('style', `margin: 10px 0 6px; font-size: 14px; font-weight: 700; line-height: 1.4; color: ${t.accent};`);
+        el.setAttribute('style', `margin: 10px 0 6px; font-size: 14px; font-weight: 700; line-height: 1.4; color: ${cardAccentColor};`);
       } else if (k === 'p') {
-        el.setAttribute('style', `margin: 0 0 8px; font-size: 13px; line-height: 1.72; color: ${t.textColor}; word-break: break-word;`);
+        el.setAttribute('style', `margin: 0 0 8px; font-size: 13px; line-height: 1.72; color: ${cardTextColor}; word-break: break-word;`);
       } else if (k === 'blockquote') {
-        el.setAttribute('style', `margin: 8px 0; padding: 8px 10px; border-left: 3px solid ${t.accent}; background: ${t.quoteBg}; border-radius: 0 6px 6px 0; font-size: 12.5px; line-height: 1.65; color: ${t.mutedColor};`);
+        el.setAttribute('style', `margin: 8px 0; padding: 8px 10px; border-left: 3px solid ${t.accent}; background: ${t.quoteBg}; border-radius: 0 6px 6px 0; font-size: 12.5px; line-height: 1.65; color: ${inInfoCard ? 'inherit' : t.mutedColor};`);
       } else if (k === 'ul' || k === 'ol') {
-        el.setAttribute('style', `margin: 4px 0 8px; padding-left: 18px; font-size: 13px; line-height: 1.68; color: ${t.textColor};`);
+        el.setAttribute('style', `margin: 4px 0 8px; padding-left: 18px; font-size: 13px; line-height: 1.68; color: ${cardTextColor};`);
       } else if (k === 'li') {
         const isTask = el.hasAttribute('data-task-item') || Boolean(el.querySelector('[data-task]'));
-        el.setAttribute('style', `margin: 3px 0; line-height: 1.68; color: ${t.textColor};${isTask ? ' list-style-type: none; margin-left: -16px;' : ''}`);
+        el.setAttribute('style', `margin: 3px 0; line-height: 1.68; color: ${cardTextColor};${isTask ? ' list-style-type: none; margin-left: -16px;' : ''}`);
       } else if (k === 'pre') {
         el.setAttribute('style', `margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: ${t.codeBg}; color: ${t.codeColor}; font-size: 11px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; font-family: 'SFMono-Regular', Consolas, monospace;`);
       } else if (k === 'code' && el.parentElement?.tagName.toLowerCase() !== 'pre') {
-        el.setAttribute('style', `padding: 1px 5px; border-radius: 4px; background: ${t.accentBg}; color: ${t.accent}; font-size: 11.5px; font-family: 'SFMono-Regular', Consolas, monospace;`);
+        el.setAttribute('style', `padding: 1px 5px; border-radius: 4px; background: ${inInfoCard ? 'rgba(0,0,0,0.06)' : t.accentBg}; color: ${cardAccentColor}; font-size: 11.5px; font-family: 'SFMono-Regular', Consolas, monospace;`);
       } else if (k === 'strong' || k === 'b') {
-        el.setAttribute('style', `color: ${t.accent}; font-weight: 700;`);
+        el.setAttribute('style', `color: ${cardAccentColor}; font-weight: 700;`);
+      } else if (k === 'a' && inInfoCard) {
+        el.style.color = 'inherit';
       } else if (k === 'img') {
         el.setAttribute('style', 'display: block; max-width: 100%; max-height: 175px; object-fit: contain; margin: 8px auto; border-radius: 8px;');
       } else if (k === 'table') {
-        el.setAttribute('style', `width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 11.5px; color: ${t.textColor};`);
+        el.setAttribute('style', `width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 11.5px; color: ${cardTextColor};`);
       } else if (k === 'th') {
         el.setAttribute('style', `padding: 5px 6px; border: 1px solid ${t.borderColor}; background: ${t.accentBg}; font-weight: 600; text-align: left;`);
       } else if (k === 'td') {
@@ -146,7 +160,7 @@
           return;
         }
       }
-      Array.from(el.children).forEach(applyTree);
+      Array.from(el.children).forEach((child) => applyTree(child, inInfoCard));
     };
 
     if (tag === 'div' && clone.classList?.contains('mac-code-block')) {
@@ -163,7 +177,7 @@
   // 把超长段落按句号/换行切分为适合装入卡片的子段
   function splitLongParagraphHtml(pEl, maxChars = 150) {
     const text = (pEl.textContent || '').trim();
-    if (text.length <= maxChars || pEl.querySelector('img, code, a')) return [pEl];
+    if (text.length <= maxChars || pEl.querySelector('img, code, a, strong, em, b, i, del, sup, sub, span')) return [pEl];
     const chunks = [];
     const sentences = text.split(/(?<=[。！？!?；;\n])/);
     let buf = '';
@@ -220,7 +234,8 @@
           lookahead.push(blocks[k]);
           if (!blocks[k].isHeading) break;
         }
-        const cantFitGroup = measureHeight([...current, ...lookahead]) > maxBodyHeight;
+        const lookaheadFits = measureHeight(lookahead) <= maxBodyHeight;
+        const cantFitGroup = lookaheadFits && measureHeight([...current, ...lookahead]) > maxBodyHeight;
         if (curHeight > maxBodyHeight * 0.55 || cantFitGroup) {
           flush(false);
         }
@@ -243,22 +258,24 @@
         current = carried;
       }
 
-      // 单块本身超限：若是列表则按子项平滑拆分跨页
+      // 单块本身超限：若是列表则按子项平滑拆分跨页（保留 <ol start> 连续编号）
       if (block.listItems && block.listItems.length > 1) {
         let subItems = [];
+        let startOffset = 0;
         for (const itemHtml of block.listItems) {
           const nextSub = [...subItems, itemHtml];
-          const testBlock = { ...block, html: block.wrapList(nextSub) };
+          const testBlock = { ...block, html: block.wrapList(nextSub, startOffset) };
           if (subItems.length > 0 && measureHeight([...current, testBlock]) > maxBodyHeight) {
-            current.push({ ...block, html: block.wrapList(subItems) });
+            current.push({ ...block, html: block.wrapList(subItems, startOffset) });
             flush();
+            startOffset += subItems.length;
             subItems = [itemHtml];
           } else {
             subItems = nextSub;
           }
         }
         if (subItems.length > 0) {
-          current.push({ ...block, html: block.wrapList(subItems) });
+          current.push({ ...block, html: block.wrapList(subItems, startOffset) });
         }
         continue;
       }
@@ -295,7 +312,7 @@
     const pageLabel = `${String(index).padStart(2, '0')} / ${String(total).padStart(2, '0')}`;
     const footerLeft = author ? `@${escapeHtml(author)}` : 'MoPai 墨排';
     const headerBar = t.id === 'clean_note'
-      ? `<div style="display:flex;align-items:center;justify-content:space-between;padding-bottom:8px;margin-bottom:8px;border-bottom:1px solid ${t.borderColor};font-size:10.5px;color:${t.mutedColor};"><span>● 笔记卡片</span><span>${kind === 'cover' ? 'COVER' : pageLabel}</span></div>`
+      ? `<div style="display:flex;align-items:center;justify-content:space-between;padding-bottom:8px;margin-bottom:8px;border-bottom:1px solid ${t.borderColor};font-size:10.5px;color:${t.mutedColor};"><span>● 笔记卡片</span><span>${kind === 'cover' ? 'COVER' : (showPageNumber ? 'NOTE' : pageLabel)}</span></div>`
       : '';
     const footerBar = showPageNumber
       ? `<div style="margin-top:auto;padding-top:10px;border-top:1px solid ${t.borderColor};display:flex;align-items:center;justify-content:space-between;font-size:10.5px;color:${t.mutedColor};flex-shrink:0;">
@@ -363,12 +380,16 @@
       if (tagName === 'ul' || tagName === 'ol') {
         const listItems = Array.from(styled.children).map((li) => li.outerHTML);
         const listStyle = styled.getAttribute('style') || '';
+        const baseStart = tagName === 'ol' ? Math.max(1, parseInt(styled.getAttribute('start') || '1', 10) || 1) : 1;
         blocks.push({
           html: styled.outerHTML,
           isHr: false,
           isHeading: false,
           listItems,
-          wrapList: (items) => `<${tagName} style="${listStyle}">${items.join('')}</${tagName}>`,
+          wrapList: (items, offset = 0) => {
+            const startAttr = tagName === 'ol' && (baseStart + offset) > 1 ? ` start="${baseStart + offset}"` : '';
+            return `<${tagName}${startAttr} style="${listStyle}">${items.join('')}</${tagName}>`;
+          },
         });
         continue;
       }
@@ -400,12 +421,21 @@
     document.body.appendChild(probe);
 
     let bodyPages = [];
+    const inertDoc = document.implementation ? document.implementation.createHTMLDocument('') : null;
     try {
       bodyPages = paginateBlocksWithMeasurer(blocks, {
         maxBodyHeight,
         splitByHr,
         measureHeight: (items) => {
-          probe.innerHTML = items.map((b) => b.html).join('');
+          const markup = items.map((b) => b.html).join('');
+          if (inertDoc) {
+            const holder = inertDoc.createElement('div');
+            holder.innerHTML = markup;
+            const nodes = Array.from(holder.childNodes).map((n) => document.importNode(n, true));
+            probe.replaceChildren(...nodes);
+          } else {
+            probe.innerHTML = markup;
+          }
           return probe.scrollHeight;
         },
       });
@@ -487,7 +517,8 @@
     let offset = 0;
 
     for (const entry of entries) {
-      const nameBytes = encoder.encode(entry.name);
+      const safeName = String(entry.name || 'file.bin').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\.\.(\/|$)/g, '') || 'file.bin';
+      const nameBytes = encoder.encode(safeName);
       const data = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
       const crc = crc32(data);
 
@@ -562,8 +593,11 @@
   }
 
   function dataUrlToUint8Array(dataUrl) {
-    const b64 = String(dataUrl).slice(String(dataUrl).indexOf(',') + 1);
-    const bin = atob(b64);
+    const m = /^data:[^;,]+(?:;[^;,]*)*;base64,([A-Za-z0-9+/=\s]+)$/.exec(String(dataUrl || ''));
+    if (!m || !m[1].trim()) {
+      throw new Error('无效的 Base64 图片数据（可能因画布超限渲染失败）');
+    }
+    const bin = atob(m[1].replace(/\s+/g, ''));
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;

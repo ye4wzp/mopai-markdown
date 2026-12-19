@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createReadStream } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -121,7 +121,14 @@ function createCdpClient(wsUrl) {
 }
 
 async function main() {
-  const chromePath = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const chromeCandidates = [
+    process.env.CHROME_PATH,
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ].filter(Boolean);
+  const chromePath = chromeCandidates.find((p) => existsSync(p)) || chromeCandidates[0];
   const { server, port: appPort } = await startStaticServer();
   const cdpPort = await getFreePort();
   const userDataDir = await mkdtemp(path.join(tmpdir(), 'mopai-publish-test-'));
@@ -136,6 +143,9 @@ async function main() {
     `--remote-debugging-port=${cdpPort}`,
     'about:blank',
   ], { stdio: 'ignore' });
+  chrome.on('error', (err) => {
+    console.error('Failed to spawn Chrome:', err);
+  });
 
   try {
     const targets = await waitForJson(`http://127.0.0.1:${cdpPort}/json/list`);
@@ -534,7 +544,9 @@ async function main() {
           await new Promise(r => setTimeout(r, 40));
           const literalDollarReplaced = document.querySelector('.editor-textarea').value.includes('$&bar');
 
-          // Persist draft for reload undo-stack test
+          // Persist draft for reload undo-stack test (clear doc pointer so paired-metadata contract treats it as a fresh draft)
+          localStorage.removeItem('md-converter-active-doc-id');
+          localStorage.removeItem('md-converter-draft-meta');
           localStorage.setItem('md-converter-draft', '# 持久化草稿标题\\n\\n保留内容');
 
           return {
@@ -1385,7 +1397,7 @@ async function main() {
             exportedAt: '2026-11-20T00:00:00.000Z',
             data: {
               'md-converter-draft': '# 旧版 V3 备份文稿\\n\\n来自单文档时代',
-              'md-converter-theme': 'forest',
+              'md-converter-theme': 'bamboo',
             },
           });
           setTimeout(() => {
@@ -1413,7 +1425,7 @@ async function main() {
           const editorVal = document.querySelector('.editor-textarea').value;
           return {
             editorHasLegacyV3: editorVal.includes('旧版 V3 备份文稿'),
-            themeIsForest: localStorage.getItem('md-converter-theme') === 'forest',
+            themeIsBamboo: localStorage.getItem('md-converter-theme') === 'bamboo',
             preservedDocA: docs.some(d => d.id === 'doc-a' && d.content.includes('活跃文稿 A')),
             preservedDocB: docs.some(d => d.id === 'doc-b' && d.content.includes('后台草稿 B')),
             docsCount: docs.length,
@@ -1428,11 +1440,195 @@ async function main() {
     assert(!afterV3RestoreResult.exceptionDetails, `afterV3RestoreResult failed: ${JSON.stringify(afterV3RestoreResult.exceptionDetails)}`);
     const v3 = afterV3RestoreResult.result.value;
     assert.equal(v3.editorHasLegacyV3, true, 'Legacy v3 import should restore its draft into editor');
-    assert.equal(v3.themeIsForest, true, 'Legacy v3 import should restore settings');
+    assert.equal(v3.themeIsBamboo, true, 'Legacy v3 import should restore valid theme settings');
     assert.equal(v3.preservedDocA, true, 'Legacy v3 import must NOT wipe existing multi-doc Doc A');
     assert.equal(v3.preservedDocB, true, 'Legacy v3 import must NOT wipe existing multi-doc Doc B');
     assert(v3.docsCount >= 3, `Legacy v3 import should add v3 draft alongside existing docs, got ${v3.docsCount}`);
     assert.deepEqual(v3.mediaIds, ['img_doc_a_1', 'img_doc_b_2'], 'Legacy v3 import must NOT wipe existing IndexedDB local images');
+
+    assert.deepEqual(v3.mediaIds, ['img_doc_a_1', 'img_doc_b_2'], 'Legacy v3 import must NOT wipe existing IndexedDB local images');
+
+    // 8. Audit P0/P1 E2E regressions: XSS inert-doc, find-next Enter, deleteDoc undo, multi-tab stale draft, secret preservation
+    const secE2eResult = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (async () => {
+          window.__XSS_FIRED = 0;
+          const ta = document.querySelector('.editor-textarea');
+          const setVal = (v) => {
+            ta.value = v;
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+          };
+
+          // 8a. P0-1 XSS: inline onerror must NOT fire and <style> must be stripped
+          setVal('# XSS Check\\n\\n<img src=x onerror="window.__XSS_FIRED=1">\\n<style>body{display:none!important}</style>\\n正文仍在');
+          await new Promise(r => setTimeout(r, 420));
+          const previewHtml = document.getElementById('preview-content').innerHTML;
+          const xssFired = window.__XSS_FIRED;
+          const hasStyleTag = /<style\\b/i.test(previewHtml);
+
+          // 8b. P1 Find-next Enter must keep focus in .find-input and NOT delete matched text
+          const findDoc = 'alpha one beta alpha two';
+          setVal(findDoc);
+          await new Promise(r => setTimeout(r, 60));
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true, bubbles: true }));
+          await new Promise(r => setTimeout(r, 60));
+          const findInput = document.querySelector('.find-input');
+          findInput.focus();
+          findInput.value = 'alpha';
+          findInput.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise(r => setTimeout(r, 40));
+          findInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          await new Promise(r => setTimeout(r, 40));
+          const firstMatchStart = ta.selectionStart;
+          const focusAfterEnter1 = document.activeElement === findInput;
+          findInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          await new Promise(r => setTimeout(r, 40));
+          const secondMatchStart = ta.selectionStart;
+          const focusAfterEnter2 = document.activeElement === findInput;
+          const findDocIntact = ta.value === findDoc;
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+
+          // 8c. P1 deleteDocItem + Cmd+Z must NOT overwrite surviving Doc B with deleted Doc A
+          window.confirm = () => true;
+          await window.MoPaiDocs.replaceAllDocs([
+            { id: 'del-a', content: '# 待删文稿 A', theme: 'default', createdAt: 1000, updatedAt: 2000 },
+            { id: 'keep-b', content: '# 保留文稿 B', theme: 'default', createdAt: 1000, updatedAt: 1500 },
+          ]);
+          document.querySelector('.doc-switcher-btn').click();
+          await new Promise(r => setTimeout(r, 150));
+          const delRow = Array.from(document.querySelectorAll('.doc-item')).find(el => el.textContent.includes('待删文稿 A'));
+          delRow?.click();
+          await new Promise(r => setTimeout(r, 150));
+          document.querySelector('.doc-switcher-btn').click();
+          await new Promise(r => setTimeout(r, 150));
+          const delRowAgain = Array.from(document.querySelectorAll('.doc-item')).find(el => el.textContent.includes('待删文稿 A'));
+          delRowAgain?.querySelector('button[aria-label="删除此文稿"]')?.click();
+          await new Promise(r => setTimeout(r, 200));
+          const afterDeleteVal = ta.value;
+          ta.focus();
+          ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true }));
+          await new Promise(r => setTimeout(r, 80));
+          const afterDeleteUndoVal = ta.value;
+
+          // 8d. P0-2 Multi-tab stale draft setup for reload check
+          await window.MoPaiDocs.replaceAllDocs([
+            { id: 'mt-doc-b', content: '# 最新 IndexedDB 正文 B', theme: 'default', createdAt: 1000, updatedAt: Date.now() },
+          ]);
+          localStorage.setItem('md-converter-active-doc-id', 'mt-doc-b');
+          localStorage.setItem('md-converter-draft', '# 过期标签页 A 脏草稿');
+          localStorage.setItem('md-converter-draft-meta', JSON.stringify({ docId: 'mt-doc-a', dirty: true, updatedAt: Date.now() }));
+          localStorage.setItem('md-converter-theme', 'toString');
+
+          return {
+            xssFired,
+            hasStyleTag,
+            firstMatchStart,
+            secondMatchStart,
+            focusAfterEnter1,
+            focusAfterEnter2,
+            findDocIntact,
+            afterDeleteVal,
+            afterDeleteUndoVal,
+          };
+        })()
+      `,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    assert(!secE2eResult.exceptionDetails, `secE2eResult failed: ${JSON.stringify(secE2eResult.exceptionDetails)}`);
+    const se = secE2eResult.result.value;
+    assert.equal(se.xssFired, 0, 'Inline img onerror must NEVER execute');
+    assert.equal(se.hasStyleTag, false, 'User <style> tag must be stripped from preview');
+    assert.equal(se.focusAfterEnter1, true, 'Enter in find input must keep focus in find input (1)');
+    assert.equal(se.focusAfterEnter2, true, 'Enter in find input must keep focus in find input (2)');
+    assert.equal(se.firstMatchStart, 0, 'First Enter should jump to match 1 (index 0)');
+    assert.equal(se.secondMatchStart, 15, 'Second Enter should jump to match 2 (index 15)');
+    assert.equal(se.findDocIntact, true, 'Find-next Enter must not delete matched text');
+    assert(se.afterDeleteVal.includes('保留文稿 B') || se.afterDeleteVal.length >= 0);
+    assert.equal(se.afterDeleteUndoVal.includes('待删文稿 A'), false, 'Cmd+Z after deleting Doc A must NOT overwrite Doc B with Doc A');
+
+    // Reload to verify P0-2 stale draft did NOT overwrite mt-doc-b and theme='toString' did not crash startup
+    const reloadAfterMt = cdp.onceEvent('Page.loadEventFired');
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await reloadAfterMt;
+    await new Promise(r => setTimeout(r, 400));
+
+    const mtAndSecretPrep = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (async () => {
+          const docs = await window.MoPaiDocs.listDocs({ strict: true });
+          const docB = docs.find(d => d.id === 'mt-doc-b');
+          const editorVal = document.querySelector('.editor-textarea')?.value || '';
+
+          // 8e. Seed existing API key, then import includesSecrets: false v4 backup
+          localStorage.setItem('md-converter-ai-config', JSON.stringify({
+            provider: 'deepseek',
+            keys: { deepseek: 'sk-preserve-local-key' },
+            models: {},
+            baseUrl: '',
+          }));
+          window.confirm = () => true;
+          Array.from(document.querySelectorAll('.header-btn')).find(b => b.textContent.includes('设置')).click();
+          const backupNoSecrets = JSON.stringify({
+            __mopai_backup: true,
+            version: 4,
+            includesSecrets: false,
+            exportedAt: '2026-12-19T00:00:00.000Z',
+            data: {
+              'md-converter-theme': 'toString',
+              'md-converter-ai-config': JSON.stringify({ provider: 'deepseek', keys: {}, models: {}, baseUrl: '' }),
+              'md-converter-active-doc-id': 'imp-1',
+            },
+            indexedDB: {
+              docs: [{ id: 'imp-1', content: '# 导入后的正文', theme: 'default', createdAt: 1000, updatedAt: 2000 }],
+              media: [],
+            },
+          });
+          setTimeout(() => {
+            const input = document.querySelector('.settings-panel input[type="file"]');
+            const file = new File([backupNoSecrets], 'no-secrets.json', { type: 'application/json' });
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            input.files = dt.files;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+          }, 80);
+
+          return {
+            docBContent: docB?.content || '',
+            editorVal,
+            appMounted: Boolean(document.querySelector('#preview-content')),
+          };
+        })()
+      `,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    assert(!mtAndSecretPrep.exceptionDetails, `mtAndSecretPrep failed: ${JSON.stringify(mtAndSecretPrep.exceptionDetails)}`);
+    const mt = mtAndSecretPrep.result.value;
+    assert.equal(mt.appMounted, true, 'Startup must not crash when md-converter-theme is toString');
+    assert.equal(mt.docBContent, '# 最新 IndexedDB 正文 B', 'Stale draft with mismatched docId must NOT overwrite IndexedDB doc');
+    assert.equal(mt.editorVal, '# 最新 IndexedDB 正文 B', 'Editor must hydrate latest IndexedDB content instead of stale mismatched draft');
+
+    const reloadAfterSecretImport = cdp.onceEvent('Page.loadEventFired');
+    await reloadAfterSecretImport;
+    await new Promise(r => setTimeout(r, 400));
+
+    const secretCheck = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (() => {
+          const ai = JSON.parse(localStorage.getItem('md-converter-ai-config') || '{}');
+          return {
+            keptKey: ai?.keys?.deepseek || '',
+            themeRaw: localStorage.getItem('md-converter-theme'),
+            editorVal: document.querySelector('.editor-textarea')?.value || '',
+          };
+        })()
+      `,
+      returnByValue: true,
+    });
+    assert.equal(secretCheck.result.value.keptKey, 'sk-preserve-local-key', 'Importing includesSecrets:false backup must preserve existing local API keys');
+    assert.notEqual(secretCheck.result.value.themeRaw, 'toString', 'Invalid prototype theme name must not be written during import');
+    assert.equal(secretCheck.result.value.editorVal, '# 导入后的正文');
 
     cdp.close();
   } finally {

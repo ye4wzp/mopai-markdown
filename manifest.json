@@ -1,16 +1,25 @@
 {
+  "id": "./",
   "name": "MoPai 墨排",
   "short_name": "MoPai",
   "description": "优雅高效的多平台 Markdown 排版工具",
-  "start_url": "/",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#1a1a2e",
   "theme_color": "#4f6ef7",
   "icons": [
     {
-      "src": "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%231b2238'/><stop offset='1' stop-color='%233955d9'/></linearGradient></defs><rect width='32' height='32' rx='8' fill='url(%23g)'/><g transform='translate(4 4)' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3 17.5 11.5 15 17.5H9L6.5 11.5 12 3z'/><path d='M12 3v8'/><circle cx='12' cy='11.5' r='1.4' fill='white' stroke='none'/><path d='M8.5 20.5h7'/></g></svg>",
-      "sizes": "any",
-      "type": "image/svg+xml"
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
     }
   ]
 }

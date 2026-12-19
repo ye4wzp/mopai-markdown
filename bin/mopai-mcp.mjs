@@ -3,13 +3,98 @@
 // MoPai 墨排 — Zero-dependency MCP Server (stdio JSON-RPC 2.0)
 // Tools: list_themes, render_markdown, format_file, extract_outline, publish_wechat_draft
 // ============================================
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractOutline, listThemes, renderMarkdown, stripFrontmatter } from '../lib/renderer.mjs';
 import { publishWechatDraft } from '../lib/wechat-api.mjs';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const pkgVersion = (() => {
+  try { return JSON.parse(readFileSync(resolve(projectRoot, 'package.json'), 'utf8')).version || '3.2.0'; }
+  catch { return '3.2.0'; }
+})();
+
+const MAX_DOC_BYTES = 16 * 1024 * 1024;
+const MAX_HEADER_BYTES = 8192;
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const ALLOWED_INPUT_EXTS = new Set(['.md', '.markdown', '.txt']);
+const ALLOWED_OUTPUT_EXTS = new Set(['.html', '.htm', '.md', '.markdown']);
+const ALLOWED_FONTS = new Set(['sans', 'serif', 'mono']);
+const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26']);
+
+function getAllowedRoots() {
+  const raw = process.env.MOPAI_ALLOWED_ROOTS;
+  const entries = raw ? raw.split(delimiter).map((s) => s.trim()).filter(Boolean) : [process.cwd()];
+  const roots = [];
+  for (const entry of entries) {
+    try { roots.push(realpathSync(resolve(entry))); } catch {}
+  }
+  return roots;
+}
+
+function isWithinRoot(targetReal, roots) {
+  return roots.some((root) => targetReal === root || targetReal.startsWith(root + sep));
+}
+
+function resolveAllowedReadPath(rawPath, { allowedExts = ALLOWED_INPUT_EXTS } = {}) {
+  if (!rawPath || typeof rawPath !== 'string') throw new Error('inputPath is required');
+  const roots = getAllowedRoots();
+  if (!roots.length) throw new Error('No accessible allowed workspace roots');
+  const fileReal = realpathSync(resolve(rawPath));
+  if (!isWithinRoot(fileReal, roots)) {
+    throw new Error('Access denied: path is outside allowed workspace roots (configure MOPAI_ALLOWED_ROOTS)');
+  }
+  const st = statSync(fileReal);
+  if (!st.isFile()) throw new Error('inputPath must be a regular file');
+  if (st.size > MAX_DOC_BYTES) throw new Error('File exceeds maximum allowed size (16 MB)');
+  if (allowedExts && !allowedExts.has(extname(fileReal).toLowerCase())) {
+    throw new Error(`Unsupported file extension: ${extname(fileReal) || '(none)'}`);
+  }
+  return fileReal;
+}
+
+function resolveAllowedWritePath(rawPath, { overwrite = false, allowedExts = ALLOWED_OUTPUT_EXTS } = {}) {
+  if (!rawPath || typeof rawPath !== 'string') throw new Error('outputPath is required');
+  const roots = getAllowedRoots();
+  const abs = resolve(rawPath);
+  if (allowedExts && !allowedExts.has(extname(abs).toLowerCase())) {
+    throw new Error(`Unsupported output file extension: ${extname(abs) || '(none)'}`);
+  }
+  // 向上查找首个已存在的祖先目录并做 realpathSync 校验，防符号链接逃逸
+  let cursor = dirname(abs);
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  const ancestorReal = realpathSync(cursor);
+  if (!isWithinRoot(ancestorReal, roots)) {
+    throw new Error('Access denied: outputPath is outside allowed workspace roots');
+  }
+  if (existsSync(abs)) {
+    const targetReal = realpathSync(abs);
+    if (!isWithinRoot(targetReal, roots)) throw new Error('Access denied: outputPath symlink escapes workspace');
+    if (!overwrite) throw new Error('Refusing to overwrite existing file without overwrite: true');
+  }
+  return abs;
+}
+
+function validateRenderOptions(args) {
+  if (args.color !== undefined && (typeof args.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(args.color))) {
+    throw new Error('color must be #RRGGBB');
+  }
+  if (args.fontFamily !== undefined && !ALLOWED_FONTS.has(args.fontFamily)) {
+    throw new Error('fontFamily must be sans, serif, or mono');
+  }
+  if (args.fontSize !== undefined) {
+    const n = Number(args.fontSize);
+    if (!Number.isFinite(n) || n < 10 || n > 32) throw new Error('fontSize must be between 10 and 32');
+  }
+  if (args.theme !== undefined && typeof args.theme !== 'string') {
+    throw new Error('theme must be a string');
+  }
+}
 
 const TOOLS = [
   {
@@ -52,7 +137,8 @@ const TOOLS = [
         wechatFootnote: { type: 'boolean', description: '是否将外链转为微信文末脚注（默认 true）' },
         macCodeBlock: { type: 'boolean', description: '是否启用 Mac 风格代码块标题栏（默认 true）' },
         simple: { type: 'boolean' },
-        fullDocument: { type: 'boolean' },
+        fullDocument: { type: 'boolean', description: '是否包裹为完整独立 HTML 文档（默认 true）' },
+        overwrite: { type: 'boolean', description: '若 outputPath 已存在是否允许覆盖（默认 false）' },
         stageSlug: { type: 'string', description: '可选：若提供 slug，将去 frontmatter 正文写入 article-assets/<slug>/article.md 并返回 ?load= 路径' },
       },
       required: ['inputPath'],
@@ -79,7 +165,9 @@ const TOOLS = [
         inputPath: { type: 'string', description: '本地 Markdown 文件路径（与 markdown 二选一，相对图片路径按此目录解析）' },
         theme: { type: 'string', description: '主题 key（默认读取 frontmatter.theme 或 default）' },
         color: { type: 'string', description: '可选自定义主色（#RRGGBB）' },
-        title: { type: 'string', description: '可选覆盖草稿标题（<=64字）' },
+        title: { type: 'string', description: '可选覆盖草稿标题（<=32字）' },
+        fontFamily: { type: 'string', enum: ['sans', 'serif', 'mono'] },
+        fontSize: { type: 'number', enum: [14, 15, 16, 17, 18] },
         author: { type: 'string', description: '可选作者名（<=16字）' },
         digest: { type: 'string', description: '可选摘要（<=120字）' },
         cover: { type: 'string', description: '可选封面图片路径或 URL（默认取 frontmatter.cover 或正文首图）' },
@@ -103,6 +191,7 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'render_markdown') {
     if (typeof args.markdown !== 'string') throw new Error('markdown must be a string');
+    validateRenderOptions(args);
     const res = renderMarkdown(args.markdown, args);
     return {
       content: [{
@@ -119,8 +208,8 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'format_file') {
-    if (!args.inputPath || typeof args.inputPath !== 'string') throw new Error('inputPath is required');
-    const absIn = resolve(args.inputPath);
+    validateRenderOptions(args);
+    const absIn = resolveAllowedReadPath(args.inputPath);
     const md = readFileSync(absIn, 'utf8');
     const res = renderMarkdown(md, {
       theme: args.theme || 'default',
@@ -135,7 +224,7 @@ async function handleToolCall(name, args = {}) {
     });
     const out = { title: res.title, theme: res.theme, color: res.color, wordCount: res.outline.wordCount };
     if (args.outputPath) {
-      const absOut = resolve(args.outputPath);
+      const absOut = resolveAllowedWritePath(args.outputPath, { overwrite: Boolean(args.overwrite) });
       mkdirSync(dirname(absOut), { recursive: true });
       writeFileSync(absOut, res.html, 'utf8');
       out.outputPath = absOut;
@@ -143,13 +232,23 @@ async function handleToolCall(name, args = {}) {
       out.html = res.html;
     }
     if (args.stageSlug !== undefined) {
-      const cleanSlug = String(args.stageSlug).trim().replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+|-+$/g, '');
+      const cleanSlug = String(args.stageSlug).trim().replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 80);
       if (!cleanSlug || !/[a-zA-Z0-9]/.test(cleanSlug)) {
         throw new Error('stageSlug must contain at least one alphanumeric character');
       }
+      const assetsBase = resolve(projectRoot, 'article-assets');
+      mkdirSync(assetsBase, { recursive: true });
+      const assetsReal = realpathSync(assetsBase);
+      const stageDir = resolve(assetsReal, cleanSlug);
+      if (existsSync(stageDir) && !realpathSync(stageDir).startsWith(assetsReal + sep)) {
+        throw new Error('Access denied: stageSlug resolves outside article-assets');
+      }
+      mkdirSync(stageDir, { recursive: true });
+      const stagePath = resolve(stageDir, 'article.md');
+      if (existsSync(stagePath) && !realpathSync(stagePath).startsWith(assetsReal + sep)) {
+        throw new Error('Access denied: staged file symlink escapes article-assets');
+      }
       const { body } = stripFrontmatter(md);
-      const stagePath = resolve(projectRoot, 'article-assets', cleanSlug, 'article.md');
-      mkdirSync(dirname(stagePath), { recursive: true });
       writeFileSync(stagePath, body, 'utf8');
       out.stagedPath = stagePath;
       out.loadQuery = `index.html?load=article-assets/${cleanSlug}/article.md`;
@@ -158,17 +257,29 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === 'extract_outline') {
-    const md = args.markdown ?? (args.inputPath ? readFileSync(resolve(args.inputPath), 'utf8') : '');
+    if (args.markdown !== undefined && typeof args.markdown !== 'string') {
+      throw new Error('markdown must be a string');
+    }
+    const md = (typeof args.markdown === 'string' && args.markdown.length > 0)
+      ? args.markdown
+      : (args.inputPath ? readFileSync(resolveAllowedReadPath(args.inputPath), 'utf8') : '');
     if (!md) throw new Error('Provide either markdown or inputPath');
     return { content: [{ type: 'text', text: JSON.stringify(extractOutline(md), null, 2) }] };
   }
 
   if (name === 'publish_wechat_draft') {
+    validateRenderOptions(args);
+    if (args.markdown !== undefined && typeof args.markdown !== 'string') {
+      throw new Error('markdown must be a string');
+    }
+    const safeInputPath = args.inputPath ? resolveAllowedReadPath(args.inputPath) : undefined;
     const result = await publishWechatDraft({
       markdown: args.markdown,
-      inputPath: args.inputPath,
+      inputPath: safeInputPath,
       theme: args.theme,
       color: args.color,
+      fontFamily: args.fontFamily,
+      fontSize: args.fontSize,
       title: args.title,
       author: args.author,
       digest: args.digest,
@@ -200,20 +311,33 @@ function sendMessage(msg) {
   }
 }
 
+const KNOWN_TOOLS = new Set(TOOLS.map((t) => t.name));
+
 async function handleMessage(msg) {
-  if (!msg || typeof msg !== 'object') return;
-  const { id, method, params } = msg;
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+    return;
+  }
+  const { id, jsonrpc, method, params } = msg;
+  if (jsonrpc !== '2.0' || typeof method !== 'string' || !method) {
+    if (id !== undefined) {
+      sendMessage({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request' } });
+    }
+    return;
+  }
   if (method === 'notifications/initialized' || id === undefined) return;
 
   try {
     if (method === 'initialize') {
+      const requested = typeof params?.protocolVersion === 'string' ? params.protocolVersion : '';
+      const negotiated = SUPPORTED_PROTOCOLS.has(requested) ? requested : '2024-11-05';
       sendMessage({
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: params?.protocolVersion || '2024-11-05',
+          protocolVersion: negotiated,
           capabilities: { tools: {} },
-          serverInfo: { name: 'mopai-markdown', version: '3.2.0' },
+          serverInfo: { name: 'mopai-markdown', version: pkgVersion },
         },
       });
       return;
@@ -227,8 +351,18 @@ async function handleMessage(msg) {
       return;
     }
     if (method === 'tools/call') {
+      const toolName = params?.name;
+      const toolArgs = params?.arguments === undefined ? {} : params.arguments;
+      if (typeof toolName !== 'string' || !KNOWN_TOOLS.has(toolName)) {
+        sendMessage({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${String(toolName)}` } });
+        return;
+      }
+      if (!toolArgs || typeof toolArgs !== 'object' || Array.isArray(toolArgs)) {
+        sendMessage({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Tool arguments must be an object' } });
+        return;
+      }
       try {
-        const result = await handleToolCall(params?.name, params?.arguments || {});
+        const result = await handleToolCall(toolName, toolArgs);
         sendMessage({ jsonrpc: '2.0', id, result });
       } catch (toolErr) {
         sendMessage({
@@ -253,60 +387,119 @@ async function handleMessage(msg) {
   }
 }
 
-let buffer = Buffer.alloc(0);
-const LSP_PREFIX = 'content-length:';
-const HEADER_SEP = Buffer.from('\r\n\r\n');
-
-function looksLikeLspHeader(buf) {
-  const probeLen = Math.min(buf.length, LSP_PREFIX.length);
-  const head = buf.subarray(0, probeLen).toString('ascii').toLowerCase();
-  return head === LSP_PREFIX.slice(0, probeLen);
+function dispatchParsed(raw) {
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch {
+    sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+    return;
+  }
+  Promise.resolve(handleMessage(parsed)).catch((err) => {
+    sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32603, message: String(err?.message || err) } });
+  });
 }
 
-function drainBuffer() {
+let buffer = Buffer.alloc(0);
+const LSP_PREFIXES = ['content-length:', 'content-type:'];
+const HEADER_SEP_CRLF = Buffer.from('\r\n\r\n');
+const HEADER_SEP_LF = Buffer.from('\n\n');
+
+function looksLikeLspHeader(buf) {
+  const head = buf.subarray(0, Math.min(buf.length, 20)).toString('ascii').toLowerCase();
+  return LSP_PREFIXES.some((p) => head.startsWith(p.slice(0, Math.min(head.length, p.length))));
+}
+
+function findHeaderSep(buf) {
+  const crlf = buf.indexOf(HEADER_SEP_CRLF);
+  const lf = buf.indexOf(HEADER_SEP_LF);
+  if (crlf !== -1 && (lf === -1 || crlf < lf)) return { idx: crlf, len: 4 };
+  if (lf !== -1) return { idx: lf, len: 2 };
+  return null;
+}
+
+function drainBuffer(isEof = false) {
   while (buffer.length > 0) {
-    // 跳过报文间多余的空白换行
     let leading = 0;
     while (leading < buffer.length && (buffer[leading] === 0x0d || buffer[leading] === 0x0a)) leading++;
-    if (leading > 0) buffer = buffer.subarray(leading);
+    if (leading > 0) buffer = Buffer.from(buffer.subarray(leading));
     if (buffer.length === 0) return;
 
     if (looksLikeLspHeader(buffer)) {
-      framingMode = 'lsp';
-      const sep = buffer.indexOf(HEADER_SEP);
-      if (sep === -1) return; // header 尚未收齐，等待下一个 chunk
-      const header = buffer.subarray(0, sep).toString('ascii');
-      const match = header.match(/content-length:\s*(\d+)/i);
-      if (!match) {
-        buffer = buffer.subarray(sep + HEADER_SEP.length);
+      const sep = findHeaderSep(buffer);
+      if (!sep) {
+        if (buffer.length > MAX_HEADER_BYTES) {
+          sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Header too large' } });
+          buffer = Buffer.alloc(0);
+          process.exit(1);
+        }
+        return;
+      }
+      if (sep.idx > MAX_HEADER_BYTES) {
+        sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Header too large' } });
+        buffer = Buffer.alloc(0);
+        process.exit(1);
+      }
+      const headerLines = buffer.subarray(0, sep.idx).toString('ascii').split(/\r?\n/).filter(Boolean);
+      const lengthMatches = headerLines.filter((l) => /^content-length\s*:/i.test(l));
+      if (lengthMatches.length !== 1) {
+        sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Content-Length header' } });
+        buffer = Buffer.from(buffer.subarray(sep.idx + sep.len));
         continue;
       }
-      const len = Number(match[1]);
-      const frameEnd = sep + HEADER_SEP.length + len;
-      if (buffer.length < frameEnd) return; // body 尚未收齐，按精确字节长度等待
-      const body = buffer.subarray(sep + HEADER_SEP.length, frameEnd).toString('utf8');
-      buffer = buffer.subarray(frameEnd);
-      try {
-        handleMessage(JSON.parse(body));
-      } catch {
-        sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      const m = lengthMatches[0].match(/^content-length\s*:\s*(\d+)\s*$/i);
+      const len = m ? Number(m[1]) : NaN;
+      if (!Number.isSafeInteger(len) || len < 0 || len > MAX_BODY_BYTES) {
+        sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Content-Length out of range' } });
+        buffer = Buffer.alloc(0);
+        process.exit(1);
       }
+      const frameEnd = sep.idx + sep.len + len;
+      if (buffer.length < frameEnd) return;
+      framingMode = 'lsp';
+      const body = buffer.subarray(sep.idx + sep.len, frameEnd).toString('utf8');
+      buffer = Buffer.from(buffer.subarray(frameEnd));
+      dispatchParsed(body);
     } else {
       const nl = buffer.indexOf(0x0a);
-      if (nl === -1) return;
-      const line = buffer.subarray(0, nl).toString('utf8').trim();
-      buffer = buffer.subarray(nl + 1);
-      if (!line) continue;
-      try {
-        handleMessage(JSON.parse(line));
-      } catch {
-        sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      if (nl === -1) {
+        if (buffer.length > MAX_BODY_BYTES) {
+          sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Message too large' } });
+          buffer = Buffer.alloc(0);
+          process.exit(1);
+        }
+        if (isEof) {
+          const tail = buffer.toString('utf8').trim();
+          buffer = Buffer.alloc(0);
+          if (tail) dispatchParsed(tail);
+        }
+        return;
       }
+      if (nl > MAX_BODY_BYTES) {
+        sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Message too large' } });
+        buffer = Buffer.from(buffer.subarray(nl + 1));
+        continue;
+      }
+      const line = buffer.subarray(0, nl).toString('utf8').trim();
+      buffer = Buffer.from(buffer.subarray(nl + 1));
+      if (!line) continue;
+      dispatchParsed(line);
     }
   }
 }
 
+process.stdout.on('error', (err) => {
+  if (err && err.code === 'EPIPE') process.exit(0);
+});
+
 process.stdin.on('data', (chunk) => {
+  if (buffer.length + chunk.length > MAX_BODY_BYTES + MAX_HEADER_BYTES + 16) {
+    sendMessage({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Input buffer exceeded limit' } });
+    buffer = Buffer.alloc(0);
+    process.exit(1);
+  }
   buffer = Buffer.concat([buffer, chunk]);
-  drainBuffer();
+  drainBuffer(false);
+});
+
+process.stdin.on('end', () => {
+  drainBuffer(true);
 });

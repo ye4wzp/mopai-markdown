@@ -6,12 +6,14 @@ import path from 'node:path';
 const docsModulePath = path.resolve(import.meta.dirname, '../js/docs-store.js');
 const mediaModulePath = path.resolve(import.meta.dirname, '../js/media-store.js');
 const humanizerModulePath = path.resolve(import.meta.dirname, '../js/humanizer.js');
+const aiClientModulePath = path.resolve(import.meta.dirname, '../js/ai-client.js');
+const xhsModulePath = path.resolve(import.meta.dirname, '../js/xhs-cards.js');
 
-async function loadFreshUmd(filePath, globalName, { indexedDB: mockIdb = undefined } = {}) {
+async function loadFreshUmd(filePath, globalName, { indexedDB: mockIdb = undefined, fetch: mockFetch = globalThis.fetch } = {}) {
   const code = await readFile(filePath, 'utf8');
-  const root = {};
-  const runner = new Function('window', 'globalThis', 'module', 'exports', 'indexedDB', `${code}\nreturn window.${globalName};`);
-  return runner(root, root, undefined, undefined, mockIdb);
+  const root = { fetch: mockFetch };
+  const runner = new Function('window', 'globalThis', 'module', 'exports', 'indexedDB', 'fetch', `${code}\nreturn window.${globalName};`);
+  return runner(root, root, undefined, undefined, mockIdb, mockFetch);
 }
 
 const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
@@ -238,4 +240,143 @@ test('humanizer applyRewritePatch fails closed when selection is modified, ambig
   });
   assert.equal(fullChanged.ok, true);
   assert.equal(fullChanged.docChanged, true);
+
+  // 7. Empty proposalDocId vs non-empty currentDocId must fail closed
+  const emptyDocId = humanizer.applyRewritePatch({
+    currentDoc: doc,
+    currentDocId: 'doc-b',
+    proposalDocId: '',
+    before,
+    after: '不应写入',
+    isSelection: true,
+    selStart,
+    selEnd,
+  });
+  assert.equal(emptyDocId.ok, false);
+  assert.equal(emptyDocId.reason, 'doc-switched');
+});
+
+test('ai-client.js blocks __proto__ tool_call index pollution and non-loopback http endpoints', async () => {
+  const sseChunks = [
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":"__proto__","id":"bad","function":{"name":"polluted","arguments":"{}"}}]}}]}\n\n',
+    'data: {"choices":[{"delta":{"tool_calls":[{"index":999999,"id":"oom","function":{"name":"huge","arguments":"{}"}}]}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ];
+  const mockFetch = async () => ({
+    ok: true,
+    status: 200,
+    body: new ReadableStream({
+      start(controller) {
+        const enc = new TextEncoder();
+        for (const chunk of sseChunks) controller.enqueue(enc.encode(chunk));
+        controller.close();
+      },
+    }),
+  });
+  const client = await loadFreshUmd(aiClientModulePath, 'aiClient', { fetch: mockFetch });
+  assert.throws(() => client.resolveEndpoint('http://api.example.com/v1'), /HTTPS|https/);
+  assert.doesNotThrow(() => client.resolveEndpoint('http://127.0.0.1:11434/v1'));
+
+  const res = await client.chatStream({
+    provider: 'custom',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    messages: [{ role: 'user', content: 'hi' }],
+    onDelta: () => {},
+  });
+  assert.equal(res.text, 'hello');
+  assert.equal(res.toolCalls.length, 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(Array.prototype, 'polluted'), false);
+});
+
+test('media-store.js rejects SVG/malformed data URLs and unsafe GitHub path segments', async () => {
+  const media = await loadFreshUmd(mediaModulePath, 'MoPaiMedia');
+  assert.equal(media.normalizeLocalImageRecord({ id: 'img_1', dataUrl: 'data:image/png;charset=utf-8,)' }), null);
+  assert.equal(media.normalizeLocalImageRecord({ id: 'img_2', dataUrl: 'data:image/svg+xml;base64,PHN2Zy8+' }), null);
+  assert.ok(media.normalizeLocalImageRecord({ id: 'img_3', dataUrl: TINY_PNG }));
+
+  const fakePrepared = { mime: 'image/png', dataUrl: TINY_PNG, size: 100 };
+  await assert.rejects(
+    () => media.uploadToGithub
+      ? media.uploadToGithub(fakePrepared, 'a.png', { owner: '../evil', repo: 'r', branch: 'main', token: 't' })
+      : media.uploadImage({ type: 'image/png', name: 'a.png' }, { provider: 'github', github: { owner: '../evil', repo: 'r', branch: 'main', token: 't' } }),
+    /非法|无效|字符|路径|owner|用户名|compress|FileReader/i
+  );
+  assert.throws(() => media.buildGithubUrl({ owner: 'u', repo: 'r', branch: 'main', cdnType: 'custom', customDomain: 'javascript:alert(1)' }, 'a.png'));
+});
+
+test('humanizer.js hardening: quickCleanLocal, sanitizeRewriteOutput, maskNonProse, verifyFidelity, computeLineDiff', async () => {
+  const h = await loadFreshUmd(humanizerModulePath, 'MoPaiHumanizer');
+
+  // quickCleanLocal keeps frontmatter, substantive long lines, and blank lines inside code blocks
+  const doc = [
+    '---',
+    'title: 希望以上内容对您有所帮助',
+    '---',
+    '好的！以下为您整理：',
+    '',
+    '下面是一段包含重要数据 42% 和 https://example.com 的实质正文，绝不能因为开头像总结就被误删，希望以上内容对您有所帮助！',
+    '',
+    '```js',
+    'const a = 1;',
+    '',
+    '',
+    'const b = 2;',
+    '```',
+  ].join('\n');
+  const cleaned = h.quickCleanLocal(doc);
+  assert(cleaned.text.includes('title: 希望以上内容对您有所帮助'), 'Frontmatter must not be stripped');
+  assert(cleaned.text.includes('42%'), 'Substantive line with facts/URL must not be stripped');
+  assert(cleaned.text.includes('const a = 1;\n\n\nconst b = 2;'), 'Blank lines inside code block must be preserved');
+
+  // sanitizeRewriteOutput keeps two separate fenced code blocks intact
+  const twoFences = '```js\nconst a = 1;\n```\n\n中间正文。\n\n```py\nb = 2\n```';
+  assert.equal(h.sanitizeRewriteOutput(twoFences, twoFences), twoFences);
+
+  // maskNonProse & extractPlainTextForDetector preserve prose between < and >
+  const mathDoc = '当 x < 10 时很稳定，而当 y > 20 时需要限流。';
+  const plain = h.extractPlainTextForDetector(mathDoc);
+  assert(plain.includes('时很稳定') && plain.includes('而当'), 'Math < ... > must not swallow prose between them');
+
+  // verifyFidelity catches 10% -> 110% and dropped img:img_1, accepts 100MB -> 100mb
+  const fid1 = h.verifyFidelity('耗时下降 10%，见 ![图](img:img_1)，内存 100MB。', '耗时下降 110%，内存 100mb。');
+  assert.equal(fid1.ok, false);
+  assert(fid1.missing.includes('10%'), '10% must not falsely match 110%');
+  assert(fid1.missing.includes('img:img_1'), 'Dropped img:img_1 must be flagged');
+  const fid2 = h.verifyFidelity('内存 100MB。', '内存 100mb。');
+  assert.equal(fid2.ok, true, 'Unit case 100MB -> 100mb should pass');
+
+  // computeLineDiff normalizes CRLF and trims prefix/suffix on 400-line docs
+  const beforeLines = Array.from({ length: 400 }, (_, i) => `line-${i}`);
+  const afterLines = beforeLines.slice();
+  afterLines[200] = 'line-200-edited';
+  const diff = h.computeLineDiff(beforeLines.join('\r\n'), afterLines.join('\n'));
+  assert.equal(diff.changed, true);
+  assert.equal(diff.removed, 1);
+  assert.equal(diff.added, 1);
+});
+
+test('xhs-cards.js validates data URLs strictly', async () => {
+  const xhs = await loadFreshUmd(xhsModulePath, 'MoPaiXhsCards');
+  assert.throws(() => xhs.dataUrlToUint8Array('data:,'));
+  assert.throws(() => xhs.dataUrlToUint8Array(null));
+  assert.throws(() => xhs.dataUrlToUint8Array('not-a-data-url'));
+  const bytes = xhs.dataUrlToUint8Array(TINY_PNG);
+  assert(bytes instanceof Uint8Array && bytes.length > 0);
+
+  // Split ordered list keeps start offset (start="3")
+  const pages = xhs.paginateBlocksWithMeasurer(
+    [{
+      html: '<ol><li>1</li><li>2</li><li>3</li><li>4</li></ol>',
+      listItems: ['<li>1</li>', '<li>2</li>', '<li>3</li>', '<li>4</li>'],
+      wrapList: (items, offset) => `<ol start="${1 + offset}">${items.join('')}</ol>`,
+    }],
+    {
+      maxBodyHeight: 100,
+      splitByHr: false,
+      measureHeight: (blocks) => blocks.reduce((sum, b) => sum + ((b.html.match(/<li>/g) || []).length * 45), 0),
+    }
+  );
+  assert.equal(pages.length, 2);
+  assert.match(pages[1][0].html, /start="3"/);
 });

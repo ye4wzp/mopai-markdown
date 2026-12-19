@@ -18,8 +18,8 @@
           integrity="sha384-piCcpDdJ7qVeK4Tv8Z6Hpcr3ZBIgP16TxQTPVfsLFdZ5uDgwc3Y8Ho7oUnqf12qu"
           crossorigin="anonymous"></script>
   <!-- Markdown-it -->
-  <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.1.0/dist/markdown-it.min.js"
-          integrity="sha384-wLhprpjsmjc/XYIcF+LpMxd8yS1gss6jhevOp6F6zhiIoFK6AmHtm4bGKtehTani"
+  <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.3.4/dist/markdown-it.min.js"
+          integrity="sha384-/lFQw7X4WHquCXbYBPwN04ukOMwVHfPCBxi6sPRZXvzYyCkC/vU7w8FnoL4xBtL5"
           crossorigin="anonymous"></script>
   <!-- Highlight.js -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css"
@@ -38,12 +38,13 @@
           crossorigin="anonymous"></script>
   
   <!-- 样式 -->
-  <link rel="stylesheet" href="css/styles.css?v=20261214a">
+  <link rel="stylesheet" href="css/styles.css?v=20261219a">
   
   <!-- Favicon（与品牌 Logo 统一的矢量钢笔尖图标） -->
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%231b2238'/><stop offset='1' stop-color='%233955d9'/></linearGradient></defs><rect width='32' height='32' rx='8' fill='url(%23g)'/><g transform='translate(4 4)' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3 17.5 11.5 15 17.5H9L6.5 11.5 12 3z'/><path d='M12 3v8'/><circle cx='12' cy='11.5' r='1.4' fill='white' stroke='none'/><path d='M8.5 20.5h7'/></g></svg>">
   <!-- PWA -->
   <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
   <meta name="theme-color" content="#4f6ef7">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -351,7 +352,7 @@
   </defs>
 </svg>
 
-<div id="app" :class="{ dark: darkMode, 'focus-mode': focusMode }">
+<div id="app">
   <!-- Toast -->
   <div class="toast" :class="{ 'is-loading': toastKind === 'loading', 'is-warn': toastKind === 'warn' }" v-if="copySuccess" role="status" aria-live="polite">
     <progress v-if="toastKind === 'loading'" class="loading-spinner" aria-hidden="true"></progress>
@@ -359,13 +360,12 @@
     <svg v-else class="ui-icon" width="15" height="15" aria-hidden="true"><use href="#mp-i-check-circle"/></svg>
     <span v-if="copyTarget === 'wechat'">已复制，可粘贴到公众号</span>
     <span v-else-if="copyTarget === 'save'">已保存</span>
-    <span v-else-if="copyTarget === 'export' || copyTarget === 'export-html'">已导出 HTML</span>
+    <span v-else-if="copyTarget === 'export-html'">已导出 HTML</span>
     <span v-else-if="copyTarget === 'export-md'">已导出 Markdown</span>
     <span v-else-if="copyTarget === 'export-pdf'">已打开 PDF 打印窗口</span>
     <span v-else-if="copyTarget === 'export-image'">已导出长图 PNG</span>
     <span v-else-if="copyTarget === 'export-xhs-one'">已导出知识卡片 PNG</span>
     <span v-else-if="copyTarget === 'export-xhs-zip'">已打包导出小红书卡片 ZIP</span>
-    <span v-else-if="copyTarget === 'exporting-xhs'">正在渲染高清知识卡片...</span>
     <span v-else-if="copyTarget === 'export-docx'">已导出 Word 文档</span>
     <span v-else-if="copyTarget === 'export-backup'">{{ backupToastText || '已导出全量数据备份' }}</span>
     <span v-else-if="copyTarget === 'exporting-image'">正在生成长图...</span>
@@ -381,6 +381,12 @@
     <span v-else-if="copyTarget === 'humanize-applied'">已应用去 AI 味改写（可随时撤销）</span>
     <span v-else-if="copyTarget === 'zhuque-copied'">已复制纯正文，正在打开腾讯朱雀（粘贴即可测 AI 率）</span>
     <span v-else-if="copyTarget === 'doc-created'">已新建空白文稿</span>
+    <span v-else-if="copyTarget === 'inject-single-doc'">外部注入模式仅支持编辑当前单篇草稿</span>
+    <span v-else-if="copyTarget === 'multi-tab-warn'">检测到其他标签页已更新草稿或设置，请注意避免覆盖</span>
+    <span v-else-if="copyTarget === 'copy-fail'">复制失败，请检查剪贴板权限或手动复制</span>
+    <span v-else-if="copyTarget === 'image-saved-library-only'">上传期间已切换文稿，图片已存入本地图库</span>
+    <span v-else-if="copyTarget === 'popup-blocked'">浏览器拦截了新窗口，请允许弹窗后重试</span>
+    <span v-else-if="copyTarget === 'sanitize-warn'">HTML 消毒脚本未加载，已切换为纯文本安全渲染</span>
     <span v-else>已复制</span>
   </div>
 
@@ -516,7 +522,7 @@
     <!-- 左：编辑器 -->
     <div class="editor-panel" :class="{ 'mobile-active': mobileTab === 'editor' }">
       <div class="editor-header">
-        <button type="button" class="doc-switcher-btn" @click="openDocsModal" :title="'切换或管理多篇本地草稿（当前：' + currentDocTitle + '）'">
+        <button type="button" class="doc-switcher-btn" :disabled="isInjectMode" @click="openDocsModal" :title="isInjectMode ? '外部注入模式（单篇独立草稿，已禁用多文档切换）' : ('切换或管理多篇本地草稿（当前：' + currentDocTitle + '）')">
           <svg class="ui-icon ui-icon-primary" width="13" height="13" aria-hidden="true"><use href="#mp-i-folder"/></svg>
           <span class="doc-switcher-title">{{ currentDocTitle }}</span>
           <span v-if="docsList.length" class="doc-count-badge">{{ docsList.length }}</span>
@@ -605,15 +611,15 @@
                 <div class="guide-item-desc">粘贴/拖拽的图片为 Base64 格式，微信公众号<strong>可能不支持</strong>。建议使用图床上传图片获取外链：</div>
               </div>
               <div class="guide-item guide-link-item">
-                <a href="https://sm.ms" target="_blank" class="guide-link">SM.MS</a>
+                <a href="https://sm.ms" target="_blank" rel="noopener noreferrer" class="guide-link">SM.MS</a>
                 <span class="guide-link-desc">免费 · 无需注册 · 支持 API</span>
               </div>
               <div class="guide-item guide-link-item">
-                <a href="https://imgse.com" target="_blank" class="guide-link">路过图床</a>
+                <a href="https://imgse.com" target="_blank" rel="noopener noreferrer" class="guide-link">路过图床</a>
                 <span class="guide-link-desc">免费 · 国内快速 · 稳定</span>
               </div>
               <div class="guide-item guide-link-item">
-                <a href="https://github.com" target="_blank" class="guide-link">GitHub + jsDelivr</a>
+                <a href="https://github.com" target="_blank" rel="noopener noreferrer" class="guide-link">GitHub + jsDelivr</a>
                 <span class="guide-link-desc">免费 · 永久 · 需 GitHub 账号</span>
               </div>
               <div class="guide-divider"></div>
@@ -656,7 +662,7 @@
       <div class="find-replace-bar" v-if="showFindReplace">
         <div style="display:flex;gap:6px;align-items:center;flex:1;">
           <input class="find-input" type="text" v-model="findText" @input="findInEditor" @keydown.enter="onFindEnter($event)" placeholder="查找（Enter 下一个）..." style="flex:1;">
-          <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">{{ findCount ? (findIndex + 1) + '/' + findCount : '0 处' }}</span>
+          <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;">{{ findCount ? (findIndex >= 0 ? findIndex + 1 : 0) + '/' + findCount : '0 处' }}</span>
           <button class="btn" style="padding:4px 6px;" @click="findPrev" title="上一处" aria-label="上一处">
             <svg class="ui-icon" width="12" height="12" aria-hidden="true"><use href="#mp-i-chevron-up"/></svg>
           </button>
@@ -841,7 +847,7 @@
             </div>
             <div class="toggle-row-desc">自动将链接转为文末引用</div>
           </div>
-          <button class="toggle-switch" :class="{ active: wechatFootnote }" @click="toggleFootnote" aria-label="开关微信链接转脚注"></button>
+          <button type="button" role="switch" :aria-checked="wechatFootnote ? 'true' : 'false'" class="toggle-switch" :class="{ active: wechatFootnote }" @click="toggleFootnote" aria-label="开关微信链接转脚注"></button>
         </div>
         <div class="toggle-row">
           <div>
@@ -851,7 +857,7 @@
             </div>
             <div class="toggle-row-desc">三色圆点窗口样式</div>
           </div>
-          <button class="toggle-switch" :class="{ active: macCodeBlock }" @click="macCodeBlock = !macCodeBlock" aria-label="开关 Mac 代码块"></button>
+          <button type="button" role="switch" :aria-checked="macCodeBlock ? 'true' : 'false'" class="toggle-switch" :class="{ active: macCodeBlock }" @click="macCodeBlock = !macCodeBlock" aria-label="开关 Mac 代码块"></button>
         </div>
         <div class="toggle-row">
           <div>
@@ -871,7 +877,7 @@
             </div>
             <div class="toggle-row-desc">左侧显示行号</div>
           </div>
-          <button class="toggle-switch" :class="{ active: showLineNumbers }" @click="toggleLineNumbers" aria-label="开关编辑器行号"></button>
+          <button type="button" role="switch" :aria-checked="showLineNumbers ? 'true' : 'false'" class="toggle-switch" :class="{ active: showLineNumbers }" @click="toggleLineNumbers" aria-label="开关编辑器行号"></button>
         </div>
       </div>
 
@@ -887,7 +893,7 @@
         </select>
         <input v-if="aiProviderInfo.customBase" type="text" :value="aiBaseUrl" @input="setAiBaseUrl($event.target.value)" placeholder="API Base URL（如 https://api.example.com/v1）" style="width:100%;margin-top:8px;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;">
         <div style="display:flex;gap:8px;align-items:center;margin-top:8px;">
-          <input type="password" :value="aiKey" @input="setAiKey($event.target.value)" :placeholder="aiProviderInfo.customBase ? 'API Key（本地模型可留空）' : (aiProviderInfo.name + ' API Key')" style="flex:1;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;">
+          <input type="password" autocomplete="off" :value="aiKey" @input="setAiKey($event.target.value)" :placeholder="aiProviderInfo.customBase ? 'API Key（本地模型可留空）' : (aiProviderInfo.name + ' API Key')" style="flex:1;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;">
           <a v-if="aiProviderInfo.keyUrl" :href="aiProviderInfo.keyUrl" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--primary);white-space:nowrap;">获取 Key</a>
         </div>
         <input type="text" :value="aiModel" @input="setAiModel($event.target.value)" :placeholder="'模型名，留空用 ' + aiProviderInfo.defaultModel" style="width:100%;margin-top:8px;padding:6px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;">
@@ -936,10 +942,16 @@
             class="color-swatch"
             v-for="c in colorPresets"
             :key="c.color"
+            role="button"
+            tabindex="0"
+            :aria-label="'选择主题色 ' + c.name"
+            :aria-pressed="activeColor === c.color ? 'true' : 'false'"
             :style="{ background: c.color }"
             :class="{ active: activeColor === c.color }"
             :title="c.name"
             @click="setCustomColor(c.color)"
+            @keydown.enter.prevent="setCustomColor(c.color)"
+            @keydown.space.prevent="setCustomColor(c.color)"
           ></div>
         </div>
         <div class="color-input-row">
@@ -955,15 +967,15 @@
           字体
         </div>
         <div class="font-options">
-          <div class="font-option" :class="{ active: fontFamily === 'sans' }" @click="setFontFamily('sans')">
+          <div class="font-option" role="button" tabindex="0" :aria-pressed="fontFamily === 'sans' ? 'true' : 'false'" :class="{ active: fontFamily === 'sans' }" @click="setFontFamily('sans')" @keydown.enter.prevent="setFontFamily('sans')" @keydown.space.prevent="setFontFamily('sans')">
             无衬线体
             <span class="font-preview" style="font-family: -apple-system, sans-serif;">Abc 你好</span>
           </div>
-          <div class="font-option" :class="{ active: fontFamily === 'serif' }" @click="setFontFamily('serif')">
+          <div class="font-option" role="button" tabindex="0" :aria-pressed="fontFamily === 'serif' ? 'true' : 'false'" :class="{ active: fontFamily === 'serif' }" @click="setFontFamily('serif')" @keydown.enter.prevent="setFontFamily('serif')" @keydown.space.prevent="setFontFamily('serif')">
             衬线体
             <span class="font-preview" style="font-family: Georgia, serif;">Abc 你好</span>
           </div>
-          <div class="font-option" :class="{ active: fontFamily === 'mono' }" @click="setFontFamily('mono')">
+          <div class="font-option" role="button" tabindex="0" :aria-pressed="fontFamily === 'mono' ? 'true' : 'false'" :class="{ active: fontFamily === 'mono' }" @click="setFontFamily('mono')" @keydown.enter.prevent="setFontFamily('mono')" @keydown.space.prevent="setFontFamily('mono')">
             等宽体
             <span class="font-preview" style="font-family: Consolas, monospace;">Abc 你好</span>
           </div>
@@ -1066,7 +1078,7 @@
   </nav>
 
   <!-- 发布助手弹窗 -->
-  <div class="modal-overlay" v-if="showPublish" @click.self="togglePublish">
+  <div class="modal-overlay" role="dialog" aria-modal="true" aria-label="智能发布助手" v-if="showPublish" @click.self="togglePublish">
     <div class="modal" style="width:580px;">
       <div class="modal-header">
         <h3>
@@ -1093,9 +1105,13 @@
         <div class="publish-grid">
           <div
             class="publish-card"
+            role="button"
+            tabindex="0"
             v-for="p in platforms"
             :key="p.key"
             @click="publishTo(p)"
+            @keydown.enter.prevent="publishTo(p)"
+            @keydown.space.prevent="publishTo(p)"
           >
             <div class="publish-card-icon" aria-hidden="true" :style="{ background: p.color + '18', color: p.color }" v-html="p.icon"></div>
             <div class="publish-card-info">
@@ -1112,7 +1128,7 @@
   </div>
 
   <!-- 历史记录弹窗 -->
-  <div class="modal-overlay" v-if="showHistory" @click.self="toggleHistory">
+  <div class="modal-overlay" role="dialog" aria-modal="true" aria-label="历史记录" v-if="showHistory" @click.self="toggleHistory">
     <div class="modal">
       <div class="modal-header">
         <h3>
@@ -1128,7 +1144,7 @@
           暂无历史记录<br><small>点击「保存」按钮保存当前内容</small>
         </div>
         <div class="history-item" v-for="item in historyList" :key="item.id">
-          <div class="history-item-content" @click="loadHistory(item)">
+          <div class="history-item-content" role="button" tabindex="0" @click="loadHistory(item)" @keydown.enter.prevent="loadHistory(item)" @keydown.space.prevent="loadHistory(item)">
             <div class="history-item-time">{{ item.time }}</div>
             <div class="history-item-preview">{{ item.preview }}</div>
           </div>
@@ -1406,7 +1422,7 @@
   </div>
 
   <!-- 媒体中心（多图床聚合 + IndexedDB 本地图库） -->
-  <div class="modal-overlay" v-if="showImageManager" @click.self="showImageManager = false">
+  <div class="modal-overlay" role="dialog" aria-modal="true" aria-label="媒体中心与多图床" v-if="showImageManager" @click.self="showImageManager = false">
     <div class="modal" style="width:620px;max-height:78vh;">
       <div class="modal-header">
         <h3>
@@ -1473,7 +1489,7 @@
           暂无云端上传记录<br><small>在「多图床聚合设置」选择 GitHub / SM.MS / 自定义接口后，粘贴图片将自动上传并记录外链</small>
         </div>
         <div v-for="(img, idx) in imageHistory" :key="idx" style="display:flex;align-items:center;gap:12px;padding:10px;border:1px solid var(--border);border-radius:8px;margin-bottom:8px;">
-          <img :src="img.url" style="width:60px;height:60px;object-fit:cover;border-radius:6px;background:var(--hover-bg);">
+          <img :src="img.url" :alt="img.name || '已上传图片'" style="width:60px;height:60px;object-fit:cover;border-radius:6px;background:var(--hover-bg);">
           <div style="flex:1;min-width:0;">
             <div style="font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ img.name }}</div>
             <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">{{ img.provider ? '[' + img.provider + '] ' : '' }}{{ img.time }}</div>
@@ -1508,7 +1524,7 @@
               </div>
               <div class="toggle-row-desc">超过 150KB 自动限宽 1600px 压缩（自动跳过 GIF 动图与 SVG）</div>
             </div>
-            <button type="button" class="toggle-switch" :class="{ active: mediaConfig.compress }" @click="updateMediaConfig({ compress: !mediaConfig.compress })" aria-label="开关智能压缩大图"></button>
+            <button type="button" role="switch" :aria-checked="mediaConfig.compress ? 'true' : 'false'" class="toggle-switch" :class="{ active: mediaConfig.compress }" @click="updateMediaConfig({ compress: !mediaConfig.compress })" aria-label="开关智能压缩大图"></button>
           </div>
 
           <!-- GitHub + CDN 配置 -->
@@ -1534,8 +1550,8 @@
               </div>
             </div>
             <div>
-              <label class="media-field-label">Personal Access Token (仅需 repo 权限，仅存本机)</label>
-              <input class="media-input" type="password" :value="mediaConfig.github.token" @input="updateMediaNested('github', 'token', $event.target.value)" placeholder="ghp_xxx 或 github_pat_xxx">
+              <label class="media-field-label">Personal Access Token（推荐使用 Fine-grained PAT，仅勾选单仓库 Contents: Read and write，仅存本机）</label>
+              <input class="media-input" type="password" autocomplete="off" :value="mediaConfig.github.token" @input="updateMediaNested('github', 'token', $event.target.value)" placeholder="github_pat_xxx 或 ghp_xxx">
             </div>
             <div class="media-row-2">
               <div>
@@ -1558,7 +1574,7 @@
             <div>
               <label class="media-field-label">SM.MS API Token</label>
               <div style="display:flex;gap:8px;align-items:center;">
-                <input class="media-input" type="password" :value="mediaConfig.smms.token" @input="updateMediaNested('smms', 'token', $event.target.value)" placeholder="填入 SM.MS API Token">
+                <input class="media-input" type="password" autocomplete="off" :value="mediaConfig.smms.token" @input="updateMediaNested('smms', 'token', $event.target.value)" placeholder="填入 SM.MS API Token">
                 <a href="https://sm.ms/home/apitoken" target="_blank" rel="noopener noreferrer" style="font-size:11px;color:var(--primary);white-space:nowrap;">获取</a>
               </div>
             </div>
@@ -1599,7 +1615,7 @@
     <div class="modal-header">
       <h1 id="xhs-modal-title">
         <svg class="ui-icon ui-icon-rose" width="17" height="17" aria-hidden="true"><use href="#mp-i-layers"/></svg>
-        小红书知识卡片工坊（自动分页 · 1080×1440 超清）
+        小红书知识卡片工坊（自动分页 · {{ xhsConfig.ratio === '1:1' ? '1080×1080' : '1080×1440' }} 超清）
       </h1>
       <button type="button" class="close-btn" @click="closeXhsStudio" aria-label="关闭知识卡片工坊">
         <svg class="ui-icon" width="15" height="15" aria-hidden="true"><use href="#mp-i-x"/></svg>
@@ -1683,7 +1699,7 @@
   </dialog>
 
   <!-- 多文档草稿箱弹窗（IndexedDB 持久化） -->
-  <div class="modal-overlay" v-if="showDocsModal" @click.self="showDocsModal = false">
+  <div class="modal-overlay" role="dialog" aria-modal="true" aria-label="多文档草稿箱" v-if="showDocsModal" @click.self="showDocsModal = false">
     <div class="modal" style="width:540px;max-height:74vh;">
       <div class="modal-header">
         <h3>
@@ -1709,8 +1725,13 @@
           v-for="doc in filteredDocsList"
           :key="doc.id"
           class="doc-item"
+          role="button"
+          tabindex="0"
+          :aria-current="doc.id === currentDocId ? 'true' : undefined"
           :class="{ active: doc.id === currentDocId }"
           @click="switchDoc(doc)"
+          @keydown.enter.prevent="switchDoc(doc)"
+          @keydown.space.prevent="switchDoc(doc)"
         >
           <div class="doc-item-main">
             <div class="doc-item-title-row">
@@ -1738,7 +1759,7 @@
   </div>
 
   <!-- 模板库弹窗 -->
-  <div class="modal-overlay" v-if="showTemplates" @click.self="showTemplates = false">
+  <div class="modal-overlay" role="dialog" aria-modal="true" aria-label="模板库" v-if="showTemplates" @click.self="showTemplates = false">
     <div class="modal" style="width:620px;max-height:72vh;">
       <div class="modal-header">
         <h3>
@@ -1775,22 +1796,18 @@
 </div>
 
 <!-- 主题 + 模板 + 媒体库 + 小红书卡片 + 去 AI 味引擎 + 多文档草稿箱 + 应用 -->
-<script src="js/themes.js?v=20261214a"></script>
-<script src="js/ai-client.js?v=20261214a"></script>
-<script src="js/humanizer.js?v=20261214a"></script>
-<script src="js/docs-store.js?v=20261214a"></script>
-<script src="js/templates.js?v=20261214a"></script>
-<script src="js/media-store.js?v=20261214a"></script>
-<script src="js/xhs-cards.js?v=20261214a"></script>
-<script src="js/publish-utils.js?v=20261214a"></script>
-<script src="js/app.js?v=20261214a"></script>
+<script src="js/themes.js?v=20261219a"></script>
+<script src="js/ai-client.js?v=20261219a"></script>
+<script src="js/humanizer.js?v=20261219a"></script>
+<script src="js/docs-store.js?v=20261219a"></script>
+<script src="js/templates.js?v=20261219a"></script>
+<script src="js/media-store.js?v=20261219a"></script>
+<script src="js/xhs-cards.js?v=20261219a"></script>
+<script src="js/publish-utils.js?v=20261219a"></script>
+<script src="js/app.js?v=20261219a"></script>
 
 <!-- PWA Service Worker -->
-<script>
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('service-worker.js').catch(() => {});
-  }
-</script>
+<script src="js/sw-register.js?v=20261219a"></script>
 
 </body>
 </html>

@@ -30,7 +30,7 @@
 - 🤖 **AI 排版师 + 10 维去 AI 味** — 「换成适合技术文的主题，主色改微信绿」一句话搞定；内置纯本地离线 10 维 AI 味体检（官腔绕弯、黑话宣传、否定排比、假想敌、借权威、前置铺垫、标题回声、机械清单、复读重复、Burstiness 句长节奏与 MATTR 词丰度）、三档改写力度、事实冻结与改后保真核验、行级 Diff 对比确认，并支持免 Key 一键复制纯正文跳转腾讯朱雀实测 AI 率。
 - 📚 **多文档草稿箱（IndexedDB）+ 划词悬浮条** — 支持多篇文章并行撰写、搜索、复制与即时切换，拖选正文即刻呼出悬浮快捷条（加粗 / 斜体 / 行内代码 / 链接 / 仅对选中段去 AI 味）。
 - 🔌 **CLI + MCP + 微信草稿箱直发** — 自带零依赖 CLI（`bin/mopai.mjs`）、标准 stdio MCP Server（`bin/mopai-mcp.mjs`）与 `?load=` 注入入口，支持终端/Agent 直接排版、转存图片并一键直发微信公众号草稿箱（`publish-wechat` / `publish_wechat_draft`）。
-- 📕 **3:4 小红书自动分页知识卡片** — 原创语义块级智能分页 + 4 套卡片美学风格（墨韵宣纸 / 极简备忘录 / 渐变玻璃 / 暗夜极客），支持 `---` 精确换页、1080×1440 超清单张导出与纯前端零依赖一键打包 ZIP。
+- 📕 **3:4 / 1:1 小红书自动分页知识卡片** — 原创语义块级智能分页 + 4 套卡片美学风格（墨韵宣纸 / 极简备忘录 / 渐变玻璃 / 暗夜极客），支持 3:4（1080×1440）与 1:1（1080×1080）比例、`---` 精确换页、超清单张导出与纯前端零依赖一键打包 ZIP。
 - 🖼️ **多图床聚合 + IndexedDB 大图库** — 支持 IndexedDB 本地百 MB 级持久化图库（自动压缩与孤儿清理），以及 GitHub + CDN、SM.MS、自定义 HTTP 上传接口（兼容 PicGo / Lsky Pro / Worker）聚合路由。
 - 🚀 **一键分发全平台** — 14 平台按最优格式一键复制；配合 [WechatSync](https://github.com/wechatsync/Wechatsync) 扩展可直接同步到 29+ 平台创建草稿。
 - 📱 **手机端深度适配 + 离线 PWA** — `100dvh` 动态视口与刘海安全区适配、iOS `16px` 零缩放输入、中文 IME 安全回车、底部拇指快捷操作栏、单列 Bottom Sheet 抽屉，全站统一线性矢量 SVG 图标系统。
@@ -76,24 +76,26 @@
 ### 📱 预览与导出
 - **手机预览模式** — 模拟手机屏幕预览排版效果
 - **📱 手机端自适应** — 移动端编辑/预览 Tab 切换，完整功能可用
-- **导出 HTML** — 完整 HTML 文件
+- **导出 Markdown** — 导出 `.md` 文件（自动还原本地图库图片）
+- **导出 HTML** — 完整独立 HTML 文件（内置 `no-referrer` 与静态 CSP）
 - **导出 PDF** — 打印为 PDF
-- **🆕 导出长图** — 完整文档截图导出为 PNG
-- **🆕 导出 Word** — 导出 .docx 文件
-- **🆕 智能文件名** — 导出文件自动使用文章标题命名
+- **导出长图** — 完整文档截图导出为 PNG
+- **小红书知识卡片** — 自动分页 3:4 / 1:1 卡片，支持单张 PNG 与 ZIP 打包
+- **导出 Word** — 导出 `.docx` 文件（实验）
+- **全量 JSON 备份** — v4 备份覆盖 `localStorage` + IndexedDB 多文档与本地图库，默认剔除密钥，导入支持失败回滚与旧版 v3 兼容
+- **智能文件名** — 导出文件自动使用文章标题命名
 - **同步滚动** — 编辑器与预览区流畅同步滚动
 
 ### 🖼️ 图片处理
-- **图片粘贴** — ⌘V 粘贴图片，自动嵌入
-- **Base64 智能隐藏** — 编辑器内以短占位符显示，预览/导出时还原完整数据
-- **SM.MS 图床** — 粘贴图片自动上传获取永久链接（可关闭）
-- **拖拽上传** — 直接拖拽图片到编辑器
+- **图片粘贴 / 拖拽** — ⌘V 粘贴或直接拖拽图片，自动限宽压缩（仅支持常见光栅格式）
+- **IndexedDB 本地图库** — 突破 5MB `localStorage` 限制，编辑器内以 `img:<id>` 短占位符显示，预览/导出时自动还原，支持安全孤儿清理
+- **多图床聚合** — 支持 GitHub + jsDelivr / Raw / 自定义域名、SM.MS、自定义 HTTP 上传接口，失败自动降级至本地图库
 
 ### 🔧 其他功能
 - **浮动大纲目录** — TOC 面板快速跳转
 - **微信链接转脚注** — 自动将超链接转为脚注格式
 - **Mermaid 图表** — 支持流程图、时序图等
-- **模板库** — 内置多种 Markdown 模板
+- **模板库** — 内置 10 套常用 Markdown 写作模板
 - **草稿自动保存** — 内容自动保存到本地
 - **文件上传** — 支持上传 .md 文件
 - **字数统计** — 实时显示字数、字符数、阅读时间
@@ -155,11 +157,16 @@ Claude Code / Codex / Antigravity MCP 配置示例：
   "mcpServers": {
     "mopai": {
       "command": "node",
-      "args": ["/path/to/mopai-markdown/bin/mopai-mcp.mjs"]
+      "args": ["/path/to/mopai-markdown/bin/mopai-mcp.mjs"],
+      "env": {
+        "MOPAI_ALLOWED_ROOTS": "/path/to/your/articles"
+      }
     }
   }
 }
 ```
+
+> 出于安全限制，MCP Server 默认仅允许读写当前工作目录（`process.cwd()`）内的文件，可通过 `MOPAI_ALLOWED_ROOTS`（按平台路径分隔符 `:` / `;` 分隔）显式追加授权目录。
 
 ## 🔌 外部自动化注入草稿
 
@@ -182,15 +189,14 @@ http://localhost:8080/index.html?load=article-assets/my-post/article.md
 git clone https://github.com/ye4wzp/mopai-markdown.git
 cd mopai-markdown
 
-# 启动本地服务器（三选一）
-python3 -m http.server 8080
-# 或
-npx serve -p 8080
-# 或
-php -S localhost:8080
+# 启动本地服务器（推荐，需 Node 22+，零依赖）
+npm start
+# 或直接运行 CLI / 脚本
+node bin/mopai.mjs serve --port 8080
+./start.sh 8080
 
 # 打开浏览器访问
-open http://localhost:8080
+open http://127.0.0.1:8080
 ```
 
 无需安装任何依赖，纯前端项目，开箱即用。
@@ -212,13 +218,15 @@ open http://localhost:8080
 
 ## 📦 技术栈
 
-- **Vue 3** — CDN 引入，无需构建工具
-- **markdown-it** — Markdown 解析引擎
+- **Vue 3** — CDN 引入（锁定版本 + SRI），无需构建工具
+- **DOMPurify** — HTML / SVG 预消毒与后消毒，不可用时自动降级 `html: false`
+- **markdown-it** — Markdown 解析引擎（浏览器端）
 - **Highlight.js** — 代码语法高亮
-- **Mermaid.js** — 图表渲染
-- **html2canvas** — 长图导出
-- **html-docx-js** — Word 导出
+- **Mermaid.js** — 图表渲染（按需懒加载）
+- **html2canvas** — 长图导出（按需懒加载）
+- **html-docx-js** — Word 导出（按需懒加载）
 - **WechatSync SDK** — 多平台分发
+- **Node 22+** — 零依赖 CLI、MCP Server、独立渲染内核与微信公众号直发模块
 - **原生 CSS** — 无框架依赖，自定义设计系统
 
 ## 📁 项目结构
@@ -236,6 +244,7 @@ mopai-markdown/
 │   └── wechat-api.mjs  # 微信公众号草稿箱直发模块（token 缓存、图片去重上传、自动封面）
 ├── css/
 │   └── styles.css      # 设计系统、暗色隔离与手机端深度适配
+├── icons/              # PWA 192×192 / 512×512 PNG 图标
 ├── js/
 │   ├── app.js          # Vue 3 应用主逻辑
 │   ├── themes.js       # 13 种主题定义 + 矢量图标 + 示例内容
@@ -245,7 +254,8 @@ mopai-markdown/
 │   ├── media-store.js  # IndexedDB 本地大图库 + 多图床聚合（GitHub CDN / SM.MS / 自定义接口）
 │   ├── xhs-cards.js    # 3:4 / 1:1 小红书自动分页知识卡片引擎 + 零依赖 PKZIP 打包器
 │   ├── templates.js    # 10 套写作模板库
-│   └── publish-utils.js # 发布 HTML 兼容处理（含代码着色内联与 Mermaid 转 PNG）
+│   ├── publish-utils.js # 发布 HTML 兼容处理（含代码着色内联与 Mermaid 转 PNG）
+│   └── sw-register.js  # 独立 Service Worker 注册脚本
 ├── tests/              # Chrome CDP 端到端集成测试（含 375×812 移动端与去 AI 味链路）+ 单元测试
 ├── screenshots/        # 项目截图
 └── README.md

@@ -66,17 +66,49 @@
     };
   }
 
+  function isLoopbackHost(hostname) {
+    const h = String(hostname || '').toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+  }
+
+  function scrubUrlSecrets(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    try {
+      const u = new URL(s);
+      u.username = '';
+      u.password = '';
+      u.search = '';
+      return u.toString().replace(/\/+$/, s.endsWith('/') ? '/' : '');
+    } catch {
+      return '';
+    }
+  }
+
+  function assertSafeHttpUrl(raw, { allowLoopbackHttp = true, label = 'URL' } = {}) {
+    let u;
+    try { u = new URL(String(raw || '').trim()); } catch {
+      throw new Error(`${label} 格式无效，请填写完整的 https:// 地址`);
+    }
+    if (u.protocol === 'https:') return u;
+    if (u.protocol === 'http:' && allowLoopbackHttp && isLoopbackHost(u.hostname)) return u;
+    throw new Error(`${label} 仅允许使用 https:// 协议（本机调试除外）`);
+  }
+
   function mergeConfig(raw) {
     const def = getDefaultConfig();
-    if (!raw || typeof raw !== 'object') return def;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return def;
+    const prov = typeof raw.provider === 'string' && Object.prototype.hasOwnProperty.call(PROVIDERS, raw.provider)
+      ? raw.provider
+      : def.provider;
     return {
-      provider: PROVIDERS[raw.provider] ? raw.provider : def.provider,
+      provider: prov,
       compress: raw.compress !== false,
       maxWidth: Number(raw.maxWidth) >= 400 ? Number(raw.maxWidth) : def.maxWidth,
       quality: Number(raw.quality) > 0.2 && Number(raw.quality) <= 1 ? Number(raw.quality) : def.quality,
-      github: { ...def.github, ...(raw.github && typeof raw.github === 'object' ? raw.github : {}) },
-      smms: { ...def.smms, ...(raw.smms && typeof raw.smms === 'object' ? raw.smms : {}) },
-      custom: { ...def.custom, ...(raw.custom && typeof raw.custom === 'object' ? raw.custom : {}) },
+      github: { ...def.github, ...(raw.github && typeof raw.github === 'object' && !Array.isArray(raw.github) ? raw.github : {}) },
+      smms: { ...def.smms, ...(raw.smms && typeof raw.smms === 'object' && !Array.isArray(raw.smms) ? raw.smms : {}) },
+      custom: { ...def.custom, ...(raw.custom && typeof raw.custom === 'object' && !Array.isArray(raw.custom) ? raw.custom : {}) },
     };
   }
 
@@ -84,11 +116,18 @@
     const clean = mergeConfig(cfg);
     return {
       ...clean,
-      github: { ...clean.github, token: '' },
+      github: { ...clean.github, token: '', customDomain: scrubUrlSecrets(clean.github.customDomain) },
       smms: { ...clean.smms, token: '' },
-      custom: { ...clean.custom, headersText: '' },
+      custom: {
+        ...clean.custom,
+        endpoint: scrubUrlSecrets(clean.custom.endpoint),
+        urlPrefix: scrubUrlSecrets(clean.custom.urlPrefix),
+        headersText: '',
+      },
     };
   }
+
+  const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
   // 按点路径从 JSON 中读取值（如 "data.url" 或 "data.links.0.url"）
   function extractByPath(obj, pathStr) {
@@ -96,7 +135,9 @@
     const parts = String(pathStr).trim().split('.').filter(Boolean);
     let cur = obj;
     for (const part of parts) {
+      if (FORBIDDEN_KEYS.has(part)) return '';
       if (cur == null || typeof cur !== 'object') return '';
+      if (!Object.prototype.hasOwnProperty.call(cur, part)) return '';
       cur = cur[part];
     }
     return typeof cur === 'string' ? cur.trim() : '';
@@ -112,38 +153,72 @@
       if (idx <= 0) continue;
       const k = line.slice(0, idx).trim();
       const v = line.slice(idx + 1).trim();
-      if (k && v) headers[k] = v;
+      const lower = k.toLowerCase();
+      if (!k || !v || FORBIDDEN_KEYS.has(k) || lower === 'content-type') continue;
+      headers[k] = v;
     }
     return headers;
   }
 
+  const ALLOWED_RASTER_MIMES = new Set([
+    'image/jpeg',
+    'image/png',
+    'image/gif',
+    'image/webp',
+    'image/bmp',
+  ]);
+
   function sanitizeFilename(name, mime) {
-    const extFromMime = {
+    const safeMime = ALLOWED_RASTER_MIMES.has(mime) ? mime : 'image/png';
+    const ext = {
       'image/jpeg': 'jpg',
       'image/png': 'png',
       'image/gif': 'gif',
       'image/webp': 'webp',
-      'image/svg+xml': 'svg',
-    }[mime] || 'png';
+      'image/bmp': 'bmp',
+    }[safeMime] || 'png';
     const base = String(name || 'image').replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 32) || 'image';
-    const extMatch = String(name || '').match(/\.([a-zA-Z0-9]{2,5})$/);
-    const ext = extMatch ? extMatch[1].toLowerCase() : extFromMime;
     const d = new Date();
     const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}-${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
     const rand = Math.random().toString(36).slice(2, 6);
     return `${stamp}-${base}-${rand}.${ext}`;
   }
 
+  function validateGithubSegment(val, label) {
+    const s = String(val || '').trim();
+    if (!s || s === '.' || s === '..' || !/^[A-Za-z0-9._-]+$/.test(s)) {
+      throw new Error(`GitHub ${label} 格式非法`);
+    }
+    return s;
+  }
+
+  function sanitizeGithubDir(rawPath) {
+    const parts = String(rawPath || '').trim().split('/').filter(Boolean);
+    for (const seg of parts) {
+      if (seg === '.' || seg === '..' || seg === '.git' || seg === '.github') {
+        throw new Error(`GitHub 存储目录包含不允许的路径段：${seg}`);
+      }
+      if (!/^[A-Za-z0-9._-]+$/.test(seg)) {
+        throw new Error(`GitHub 存储目录包含非法字符：${seg}`);
+      }
+    }
+    return parts.join('/');
+  }
+
   function buildGithubUrl(gh, filePath) {
-    const cleanPath = String(filePath || '').replace(/^\/+/, '');
-    const branch = (gh.branch || 'main').trim() || 'main';
+    const cleanPath = String(filePath || '').replace(/^\/+/, '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
+    const branch = ((gh.branch || 'main').trim() || 'main').split('/').map(encodeURIComponent).join('/');
+    const owner = encodeURIComponent(String(gh.owner || '').trim());
+    const repo = encodeURIComponent(String(gh.repo || '').trim());
     if (gh.cdnType === 'custom' && gh.customDomain) {
-      return `${gh.customDomain.trim().replace(/\/+$/, '')}/${cleanPath}`;
+      const domain = String(gh.customDomain).trim().replace(/\/+$/, '');
+      assertSafeHttpUrl(domain, { allowLoopbackHttp: true, label: '自定义 CDN 域名' });
+      return `${domain}/${cleanPath}`;
     }
     if (gh.cdnType === 'raw') {
-      return `https://raw.githubusercontent.com/${gh.owner.trim()}/${gh.repo.trim()}/${branch}/${cleanPath}`;
+      return `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${cleanPath}`;
     }
-    return `https://cdn.jsdelivr.net/gh/${gh.owner.trim()}/${gh.repo.trim()}@${branch}/${cleanPath}`;
+    return `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${cleanPath}`;
   }
 
   function formatBytes(bytes) {
@@ -181,8 +256,17 @@
             store.createIndex('createdAt', 'createdAt', { unique: false });
           }
         };
-        req.onsuccess = () => resolve(req.result);
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => { dbPromise = null; };
+          db.onversionchange = () => {
+            try { db.close(); } catch {}
+            dbPromise = null;
+          };
+          resolve(db);
+        };
         req.onerror = () => { dbPromise = null; resolve(null); };
+        req.onblocked = () => { dbPromise = null; resolve(null); };
       } catch {
         dbPromise = null;
         resolve(null);
@@ -200,18 +284,32 @@
       size: record.size || estimateDataUrlBytes(record.dataUrl),
       createdAt: record.createdAt || Date.now(),
     };
-    memoryFallback.set(item.id, item);
+    if (!hasIndexedDB()) {
+      memoryFallback.set(item.id, item);
+      return item;
+    }
     const db = await openDb();
-    if (!db) return item;
+    if (!db) throw new Error('无法打开本地图库 (IndexedDB)');
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(item);
-      tx.oncomplete = () => resolve(item);
-      tx.onerror = () => reject(tx.error || new Error('IndexedDB 写入失败'));
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put(item);
+        tx.oncomplete = () => {
+          memoryFallback.set(item.id, item);
+          resolve(item);
+        };
+        tx.onerror = () => reject(tx.error || new Error('IndexedDB 写入失败'));
+        tx.onabort = () => reject(tx.error || new Error('IndexedDB 写入事务中止'));
+      } catch (err) {
+        if (err && err.name === 'InvalidStateError') dbPromise = null;
+        reject(err);
+      }
     });
   }
 
-  const IMAGE_PLACEHOLDER_RE = /img:([a-z0-9_]+)/g;
+  const IMAGE_PLACEHOLDER_RE = /img:([A-Za-z0-9_-]+)/g;
+  const IMAGE_ID_RE = /^[A-Za-z0-9_-]+$/;
+  const RASTER_DATA_URL_RE = /^data:image\/(png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=\r\n]+$/i;
 
   function extractImageIds(text) {
     const ids = new Set();
@@ -239,14 +337,14 @@
   function normalizeLocalImageRecord(record, fallbackNow = Date.now()) {
     if (!record || typeof record !== 'object') return null;
     const id = typeof record.id === 'string' ? record.id.trim() : '';
-    const dataUrl = typeof record.dataUrl === 'string' ? record.dataUrl : '';
-    if (!id || !/^data:(?:image\/[a-zA-Z0-9.+_-]+|application\/octet-stream);/i.test(dataUrl)) {
+    const dataUrl = typeof record.dataUrl === 'string' ? record.dataUrl.trim() : '';
+    if (!IMAGE_ID_RE.test(id) || !RASTER_DATA_URL_RE.test(dataUrl)) {
       return null;
     }
-    const mimeMatch = dataUrl.match(/^data:([^;]+);/i);
-    const mime = (typeof record.mime === 'string' && record.mime.trim())
-      ? record.mime.trim()
-      : (mimeMatch ? mimeMatch[1] : 'image/png');
+    const mimeMatch = dataUrl.match(/^data:(image\/[a-z]+);base64,/i);
+    const inferredMime = mimeMatch ? mimeMatch[1].toLowerCase().replace('image/jpg', 'image/jpeg') : 'image/png';
+    const rawMime = typeof record.mime === 'string' ? record.mime.trim().toLowerCase() : '';
+    const mime = ALLOWED_RASTER_MIMES.has(rawMime) ? rawMime : inferredMime;
     const size = Number.isFinite(Number(record.size)) && Number(record.size) > 0
       ? Number(record.size)
       : estimateDataUrlBytes(dataUrl);
@@ -287,7 +385,12 @@
           if (strict) reject(req.error || new Error('读取本地图库失败'));
           else resolve([...memoryFallback.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
         };
+        tx.onabort = () => {
+          if (strict) reject(tx.error || new Error('读取本地图库事务中止'));
+          else resolve([...memoryFallback.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
+        };
       } catch (err) {
+        if (err && err.name === 'InvalidStateError') dbPromise = null;
         if (strict) reject(err);
         else resolve([...memoryFallback.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)));
       }
@@ -337,32 +440,59 @@
   }
 
   async function deleteLocalImage(id) {
-    memoryFallback.delete(id);
+    if (!hasIndexedDB()) {
+      memoryFallback.delete(id);
+      return;
+    }
     const db = await openDb();
-    if (!db) return;
-    return new Promise((resolve) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+    if (!db) throw new Error('无法打开本地图库 (IndexedDB)');
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).delete(id);
+        tx.oncomplete = () => {
+          memoryFallback.delete(id);
+          resolve();
+        };
+        tx.onerror = () => reject(tx.error || new Error('删除本地图片失败'));
+        tx.onabort = () => reject(tx.error || new Error('删除本地图片事务中止'));
+      } catch (err) {
+        if (err && err.name === 'InvalidStateError') dbPromise = null;
+        reject(err);
+      }
     });
   }
 
   async function pruneUnusedLocalImages(usedIds) {
-    if (!(usedIds instanceof Set)) {
+    if (!usedIds || typeof usedIds.has !== 'function') {
       throw new TypeError('usedIds 必须是 Set');
     }
     const rows = await listLocalImages({ strict: true });
-    let removed = 0;
-    let freedBytes = 0;
-    for (const row of rows) {
-      if (!usedIds.has(row.id)) {
-        await deleteLocalImage(row.id);
-        removed++;
-        freedBytes += row.size || 0;
-      }
+    const toDelete = rows.filter((row) => !usedIds.has(row.id));
+    if (toDelete.length === 0) return { removed: 0, freedBytes: 0 };
+    const freedBytes = toDelete.reduce((sum, r) => sum + (r.size || 0), 0);
+    if (!hasIndexedDB()) {
+      toDelete.forEach((r) => memoryFallback.delete(r.id));
+      return { removed: toDelete.length, freedBytes };
     }
-    return { removed, freedBytes };
+    const db = await openDb();
+    if (!db) throw new Error('无法打开本地图库 (IndexedDB)');
+    return new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        for (const row of toDelete) store.delete(row.id);
+        tx.oncomplete = () => {
+          toDelete.forEach((r) => memoryFallback.delete(r.id));
+          resolve({ removed: toDelete.length, freedBytes });
+        };
+        tx.onerror = () => reject(tx.error || new Error('清理本地图库失败'));
+        tx.onabort = () => reject(tx.error || new Error('清理本地图库事务中止'));
+      } catch (err) {
+        if (err && err.name === 'InvalidStateError') dbPromise = null;
+        reject(err);
+      }
+    });
   }
 
   // 自动将旧版 localStorage 中的 Base64 图片迁移进 IndexedDB 并释放 localStorage 配额
@@ -379,21 +509,27 @@
     }
 
     const db = await openDb();
+    let migratedCount = 0;
+    let hadWriteError = false;
     for (const entry of legacyEntries) {
       if (!Array.isArray(entry) || !entry[0] || !entry[1]) continue;
       const [id, dataUrl] = entry;
-      const mimeMatch = String(dataUrl).match(/^data:([^;]+);/);
-      await putLocalImage({
-        id,
-        name: `${id}.png`,
-        mime: mimeMatch ? mimeMatch[1] : 'image/png',
-        dataUrl,
-        size: estimateDataUrlBytes(dataUrl),
-        createdAt: Date.now(),
+      const normalized = normalizeLocalImageRecord({
+        id: String(id),
+        name: `${String(id)}.png`,
+        dataUrl: String(dataUrl),
       });
+      if (!normalized) continue;
+      try {
+        await putLocalImage(normalized);
+        migratedCount++;
+      } catch (err) {
+        hadWriteError = true;
+        console.warn('旧图片迁移失败:', id, err);
+      }
     }
-    // 仅当 IndexedDB 可用并迁移成功时才清空旧 localStorage 键，保证无 IDB 环境不丢图
-    if (db && legacyEntries.length > 0) {
+    // 仅当 IndexedDB 可用且全部有效条目写入成功时才清空旧 localStorage 键，保证不丢图
+    if (db && !hadWriteError && (migratedCount > 0 || legacyEntries.length > 0)) {
       try { localStorage.removeItem(LEGACY_STORE_KEY); } catch {}
     }
     return await listLocalImages();
@@ -480,14 +616,19 @@
 
   // ─── 云图床上传适配器 ───
   async function uploadToGithub(prepared, fileName, gh, fetchImpl = fetch) {
-    const owner = (gh.owner || '').trim();
-    const repo = (gh.repo || '').trim();
     const token = (gh.token || '').trim();
-    const branch = (gh.branch || 'main').trim() || 'main';
-    const dir = (gh.path || 'images').trim().replace(/^\/+|\/+$/g, '');
-    if (!owner || !repo || !token) {
+    const rawOwner = (gh.owner || '').trim();
+    const rawRepo = (gh.repo || '').trim();
+    if (!rawOwner || !rawRepo || !token) {
       throw new Error('请先完善 GitHub 用户名、仓库名和 Personal Access Token');
     }
+    const owner = validateGithubSegment(rawOwner, '用户名');
+    const repo = validateGithubSegment(rawRepo, '仓库名');
+    const branch = (gh.branch || 'main').trim() || 'main';
+    if (!/^[A-Za-z0-9._/-]+$/.test(branch) || branch.includes('..') || branch.startsWith('/') || branch.endsWith('/')) {
+      throw new Error('GitHub 分支名格式非法');
+    }
+    const dir = sanitizeGithubDir(gh.path || 'images');
 
     const safeName = sanitizeFilename(fileName, prepared.mime);
     const filePath = dir ? `${dir}/${safeName}` : safeName;
@@ -496,6 +637,7 @@
 
     const resp = await fetchImpl(apiUrl, {
       method: 'PUT',
+      credentials: 'omit',
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: 'application/vnd.github+json',
@@ -514,7 +656,7 @@
       throw new Error(`GitHub 上传失败 (${resp.status})${detail ? '：' + detail : ''}`);
     }
 
-    return buildGithubUrl(gh, filePath);
+    return buildGithubUrl({ ...gh, owner, repo, branch }, filePath);
   }
 
   async function uploadToSmms(prepared, fileName, smms, fetchImpl = fetch) {
@@ -524,18 +666,23 @@
     formData.append('smfile', prepared.blob, sanitizeFilename(fileName, prepared.mime));
     const resp = await fetchImpl('https://sm.ms/api/v2/upload', {
       method: 'POST',
+      credentials: 'omit',
       headers: { Authorization: token },
       body: formData,
     });
     const data = await resp.json();
-    if (data.success && data.data?.url) return data.data.url;
-    if (data.code === 'image_repeated' && data.images) return data.images;
+    const outUrl = (data.success && data.data?.url) ? data.data.url : ((data.code === 'image_repeated' && data.images) ? data.images : '');
+    if (outUrl) {
+      if (!/^https?:\/\//i.test(outUrl)) throw new Error('SM.MS 返回了非法的图片 URL');
+      return outUrl;
+    }
     throw new Error(data.message || 'SM.MS 上传失败');
   }
 
   async function uploadToCustom(prepared, fileName, custom, fetchImpl = fetch) {
     const endpoint = (custom.endpoint || '').trim();
     if (!endpoint) throw new Error('请先填写自定义图床上传地址 (Endpoint)');
+    assertSafeHttpUrl(endpoint, { allowLoopbackHttp: true, label: '自定义图床上传地址' });
     const fieldName = (custom.fieldName || 'file').trim() || 'file';
     const headers = parseHeadersText(custom.headersText);
     const formData = new FormData();
@@ -543,6 +690,7 @@
 
     const resp = await fetchImpl(endpoint, {
       method: 'POST',
+      credentials: 'omit',
       headers,
       body: formData,
     });
@@ -569,7 +717,12 @@
       throw new Error(`无法按路径 "${custom.responsePath || 'data.url'}" 从响应中提取图片 URL`);
     }
     if (custom.urlPrefix && !/^https?:\/\//i.test(url)) {
-      url = `${custom.urlPrefix.trim().replace(/\/+$/, '')}/${url.replace(/^\/+/, '')}`;
+      const prefix = custom.urlPrefix.trim().replace(/\/+$/, '');
+      assertSafeHttpUrl(prefix, { allowLoopbackHttp: true, label: '自定义图床 URL 前缀' });
+      url = `${prefix}/${url.replace(/^\/+/, '')}`;
+    }
+    if (!/^https?:\/\//i.test(url)) {
+      throw new Error('自定义图床返回的图片 URL 协议非法');
     }
     return url;
   }
@@ -601,9 +754,12 @@
   return {
     CONFIG_KEY,
     PROVIDERS,
+    ALLOWED_RASTER_MIMES,
+    IMAGE_PLACEHOLDER_RE,
     getDefaultConfig,
     mergeConfig,
     stripConfigSecrets,
+    scrubUrlSecrets,
     extractByPath,
     parseHeadersText,
     buildGithubUrl,

@@ -27,11 +27,12 @@ A local, install-free Markdown typesetting tool built for creators on WeChat Off
 
 There are plenty of "Markdown → WeChat" formatters. MoPai aims at the **full write-to-publish loop**. Here's what sets it apart from a plain formatter:
 
-- 🤖 **AI typesetter** — "switch to the tech theme and make the accent WeChat green" just works across all 13 themes. Supports custom OpenAI-compatible Base URLs (relays, Ollama, LM Studio) with undoable action cards.
-- 🔌 **CLI + MCP + `?load=` automation** — zero-dependency CLI (`bin/mopai.mjs`), stdio MCP Server (`bin/mopai-mcp.mjs`), and `?load=` draft injection let scripts and coding agents render themed HTML or open drafts directly in the editor.
+- 🤖 **AI typesetter & 10-dimension humanizer** — "switch to the tech theme and make the accent WeChat green" just works across all 13 themes. Includes an offline 10-dimension AI-flavor linter, 3 rewrite intensities, fact-anchor preservation, line-level diff confirmation, and a one-click Zhuque AI-detector shortcut.
+- 📚 **Multi-doc drafts & local media library (IndexedDB)** — manage multiple drafts with search/duplicate/switch, plus an IndexedDB media library (with GitHub CDN / SM.MS / custom HTTP upload routing) and v4 JSON full backup/restore (secrets stripped by default, rollback on failure, v3-compatible).
+- 🔌 **CLI + MCP + WeChat draft publishing** — zero-dependency CLI (`bin/mopai.mjs`), stdio MCP Server (`bin/mopai-mcp.mjs`), and `?load=` draft injection let scripts and coding agents render themed HTML, open drafts directly in the editor, or push drafts straight to WeChat Official Accounts (`publish-wechat` / `publish_wechat_draft`).
 - 🚀 **One-click multi-platform distribution** — copies content in each platform's best format for 14 platforms; pairs with the [WechatSync](https://github.com/wechatsync/Wechatsync) extension to push drafts to 29+ platforms.
-- 🖼️ **Four export formats** — HTML / PDF / long-image PNG / Word, auto-named from the article title.
-- 📱 **Works offline** — installable PWA; fully usable on mobile (edit / preview tabs).
+- 🖼️ **Rich exports & Xiaohongshu cards** — Markdown / HTML / PDF / long-image PNG / Word (`.docx`) / JSON backup, plus auto-paginated 3:4 & 1:1 Xiaohongshu knowledge cards (single PNG & zero-dep ZIP export).
+- 📱 **Works offline & mobile-ready** — installable PWA with PNG icons; responsive mobile UI (`100dvh`, bottom action bar, `16px` inputs) and fail-closed DOMPurify sanitization.
 - 🎨 **13 themes + deep customization** — dark mode, custom accent color, fonts, and custom CSS.
 
 ## ✨ Features
@@ -39,9 +40,9 @@ There are plenty of "Markdown → WeChat" formatters. MoPai aims at the **full w
 - **Editor** — live preview, undo/redo (50 steps), 300ms debounced render, formatting toolbar, Tab indent, find & replace, focus mode, line numbers, keyboard shortcuts.
 - **Themes & styling** — 13 themes, dark mode, 12 preset accent colors + picker, 3 font families × 5 sizes, custom CSS, macOS-style code blocks.
 - **Publish & distribute** — 14-platform one-click copy with per-platform format (rich text / Markdown / excerpt); WechatSync integration; ⌘⇧C to copy rich text straight into the WeChat editor.
-- **Preview & export** — mobile preview, responsive mobile UI, export HTML / PDF / long image / Word, synced scrolling.
-- **Images** — paste (⌘V) / drag-drop, Base64 placeholder hiding, optional SM.MS image hosting, image manager.
-- **More** — floating TOC, WeChat link-to-footnote, Mermaid diagrams, template library, autosaved drafts, word count / reading time, word-count goal, PWA install.
+- **Preview & export** — mobile preview, responsive mobile UI, export Markdown / HTML / PDF / long image / Word / Xiaohongshu cards (3:4 & 1:1) / v4 JSON backup, synced scrolling.
+- **Images** — paste (⌘V) / drag-drop, IndexedDB local library with `img:<id>` placeholders and safe orphan cleanup, multi-host routing (GitHub CDN, SM.MS, custom HTTP endpoint).
+- **More** — floating TOC, WeChat link-to-footnote, Mermaid diagrams, 10 writing templates, autosaved multi-doc drafts, word count / reading time, word-count goal, PWA install.
 
 ## 🚀 Quick start
 
@@ -50,8 +51,8 @@ It's a pure front-end project — no build step, no dependencies.
 ```bash
 git clone https://github.com/ye4wzp/mopai-markdown.git
 cd mopai-markdown
-python3 -m http.server 8080   # or: npx serve -p 8080
-open http://localhost:8080
+npm start   # or: node bin/mopai.mjs serve --port 8080 (Node 22+, zero deps)
+open http://127.0.0.1:8080
 ```
 
 Or just use the hosted demo: <https://mopai-markdown.vercel.app>
@@ -72,8 +73,12 @@ Zero npm dependencies — runs directly on Node 22+:
 node bin/mopai.mjs themes
 node bin/mopai.mjs render article.md --theme tech --color "#07c160" --full -o out.html
 node bin/mopai.mjs outline article.md --json
-node bin/mopai-mcp.mjs   # stdio MCP server: list_themes, render_markdown, format_file, extract_outline
+node bin/mopai.mjs publish-wechat article.md --theme tech --auto-cover --dry-run
+node bin/mopai.mjs serve --port 8080
+node bin/mopai-mcp.mjs   # stdio MCP server: list_themes, render_markdown, format_file, extract_outline, publish_wechat_draft
 ```
+
+> The MCP server restricts filesystem access to `process.cwd()` by default; set `MOPAI_ALLOWED_ROOTS` (separated by `:` on POSIX or `;` on Windows) to allow additional directories.
 
 ## 🧪 Development
 

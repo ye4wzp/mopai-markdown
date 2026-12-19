@@ -18,6 +18,7 @@
     'border-bottom',
     'border-collapse',
     'color',
+    'display',
     'font-family',
     'font-size',
     'font-style',
@@ -25,6 +26,7 @@
     'height',
     'letter-spacing',
     'line-height',
+    'list-style-type',
     'margin',
     'margin-bottom',
     'margin-left',
@@ -80,8 +82,10 @@
     }
     const rect = svgEl.getBoundingClientRect();
     const vb = svgEl.viewBox?.baseVal;
-    const width = Math.ceil(rect.width || vb?.width || parseFloat(svgEl.getAttribute('width')) || 600);
-    const height = Math.ceil(rect.height || vb?.height || parseFloat(svgEl.getAttribute('height')) || 320);
+    const rawW = Math.ceil(rect.width || vb?.width || parseFloat(svgEl.getAttribute('width')) || 600);
+    const rawH = Math.ceil(rect.height || vb?.height || parseFloat(svgEl.getAttribute('height')) || 320);
+    const width = Math.min(4096, Math.max(0, rawW));
+    const height = Math.min(4096, Math.max(0, rawH));
     if (!width || !height) return Promise.resolve(null);
 
     const svgClone = svgEl.cloneNode(true);
@@ -95,10 +99,11 @@
       const img = new Image();
       img.onload = () => {
         try {
-          const scale = 2;
+          const maxScale = Math.min(2, 4096 / Math.max(width, height));
+          const scale = Math.max(0.25, maxScale);
           const canvas = document.createElement('canvas');
-          canvas.width = width * scale;
-          canvas.height = height * scale;
+          canvas.width = Math.max(1, Math.round(width * scale));
+          canvas.height = Math.max(1, Math.round(height * scale));
           const ctx = canvas.getContext('2d');
           ctx.fillStyle = bgColor || '#ffffff';
           ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -151,13 +156,29 @@
   }
 
   function filterInlineStyles(styleText) {
-    return styleText
+    const rules = String(styleText || '')
       .split(';')
       .map(rule => rule.trim())
-      .filter(Boolean)
+      .filter(Boolean);
+    // 若原始样式依赖 background-clip: text（如 gradient 主题 H1），剥离后必须同步丢弃 background，避免字底同色不可读
+    const hadTextClip = rules.some((rule) => {
+      const colon = rule.indexOf(':');
+      if (colon === -1) return false;
+      const prop = rule.slice(0, colon).trim().toLowerCase();
+      const val = rule.slice(colon + 1).trim().toLowerCase();
+      return (prop === 'background-clip' || prop === '-webkit-background-clip') && val.includes('text');
+    });
+    return rules
       .filter(rule => {
-        const prop = rule.split(':')[0]?.trim().toLowerCase();
-        return SIMPLE_STYLE_ALLOWLIST.has(prop);
+        const colon = rule.indexOf(':');
+        if (colon === -1) return false;
+        const prop = rule.slice(0, colon).trim().toLowerCase();
+        const val = rule.slice(colon + 1).trim();
+        if (!SIMPLE_STYLE_ALLOWLIST.has(prop)) return false;
+        if (hadTextClip && (prop === 'background' || prop === 'background-image')) return false;
+        if (/url\s*\(|expression\s*\(|@import/i.test(val)) return false;
+        if (prop === 'display' && !/^(block|inline-block|inline)$/i.test(val)) return false;
+        return true;
       })
       .join('; ');
   }

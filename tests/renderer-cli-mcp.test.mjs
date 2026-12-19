@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import http from 'node:http';
+import net from 'node:net';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -444,7 +447,10 @@ theme: tech
     assert.equal(calls.filter((u) => u.includes('stable_token')).length, 1, 'stable_token should be cached across calls');
 
     // 4. MCP publish_wechat_draft dryRun over stdio
-    const mcpChild = spawn('node', [path.join(projectRoot, 'bin/mopai-mcp.mjs')], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const mcpChild = spawn('node', [path.join(projectRoot, 'bin/mopai-mcp.mjs')], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, MOPAI_ALLOWED_ROOTS: dir },
+    });
     const mcpLines = [];
     let buf = '';
     mcpChild.stdout.on('data', (c) => {
@@ -611,4 +617,248 @@ test('docs-store pure helpers and humanizer plain-text extractor for Zhuque work
   assert(!plain.includes('https://example.com'), 'Markdown link/image URLs should be stripped');
   assert(!plain.includes('**'), 'Markdown emphasis markers should be stripped');
   assert(plain.includes('43 条') && plain.includes('工单') && plain.includes('完成压测验证'));
+});
+
+test('renderer.mjs security & edge-case regressions (slot breakout, self-ref, data URL, prototype, safeHref, footnotes, gradient simple)', () => {
+  // 1. Inline code in image alt must not leak HTML tags or break attributes
+  const imgCode = renderMarkdown('![see `foo` "bar"](https://example.com/a.png)');
+  assert.doesNotMatch(imgCode.html, /alt="[^"]*<code/i, 'alt attribute must contain plain text, not <code> tags');
+  assert.match(imgCode.html, /alt="see foo &quot;bar&quot;"/);
+
+  // 2. Literal legacy slot sentinel must not hang/OOM or get substituted recursively
+  const sentinelMd = 'before \u0000SLOT0\u0000 `code` \u0000SLOT1\u0000 after';
+  const started = Date.now();
+  const sentinelRes = renderMarkdown(sentinelMd);
+  assert(Date.now() - started < 1000, 'Sentinel text must render immediately without recursion');
+  assert(sentinelRes.html.includes('SLOT0'), 'Literal sentinel text should remain intact as text');
+
+  // 3. Safe raster data:image/png;base64 stays intact; non-raster SVG data URL is blocked
+  const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const okData = renderMarkdown(`![ok](${tinyPng})`);
+  assert(okData.html.includes(tinyPng), 'Safe raster data URL should render instead of #');
+  const badSvg = renderMarkdown('![bad](data:image/svg+xml;base64,PHN2Zy8+)');
+  assert(!badSvg.html.includes('image/svg+xml'), 'SVG data URL must be blocked');
+
+  // 4. Prototype property theme rejected
+  assert.throws(() => renderMarkdown('# hi', { theme: 'toString' }), /Unknown theme/);
+
+  // 5. safeHref blocks file:// and javascript:, allows https:// and mailto:
+  const hrefRes = renderMarkdown('[f](file:///etc/passwd) [j](javascript:alert(1)) [ok](https://example.com) [m](mailto:a@b.com)', { footnote: false });
+  assert(!hrefRes.html.includes('file:///etc/passwd'));
+  assert(!hrefRes.html.includes('javascript:'));
+  assert(hrefRes.html.includes('https://example.com'));
+  assert(hrefRes.html.includes('mailto:a@b.com'));
+
+  // 6. Footnotes have no \u0000SLOT placeholder and preserve literal entities without double-decoding
+  const fnRes = renderMarkdown('看 [A & `B` &lt;x&gt;](https://example.com/x)', { footnote: true });
+  assert(!fnRes.html.includes('\u0000'), 'Footnotes must never contain internal slot sentinel');
+  assert(!fnRes.html.includes('<x>'), 'Entities inside link text must never decode into live tags');
+  assert(fnRes.html.includes('[1] A &amp; B &amp;lt;x&amp;gt;: https://example.com/x'), `Unexpected footnote HTML: ${fnRes.html}`);
+
+  // 7. Gradient theme h1 drops background when background-clip: text is stripped in simple mode
+  const gradSimple = renderMarkdown('# 渐变标题', { theme: 'gradient', simple: true });
+  const h1Match = gradSimple.html.match(/<h1\b[^>]*style="([^"]*)"/i);
+  assert(h1Match, 'Expected styled h1 in gradient simple mode');
+  assert.doesNotMatch(h1Match[1], /background(-image)?\s*:/i, 'Gradient h1 in simple mode must drop background when background-clip:text is stripped');
+
+  // 8. Full HTML export includes no-referrer and static CSP meta
+  const full = renderMarkdown('# 标题', { fullDocument: true });
+  assert.match(full.html, /<meta name="referrer" content="no-referrer">/i);
+  assert.match(full.html, /Content-Security-Policy/i);
+});
+
+test('wechat-api.mjs security & edge-case regressions (SSRF, token cache keying, emoji title, host check, 88000 hint)', async () => {
+  clearTokenCache();
+  // SSRF blocks localhost, loopback, & link-local metadata endpoints (after allowing stable_token fetch)
+  const ssrfFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('stable_token')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'tok_ssrf', expires_in: 7200 }) };
+    }
+    throw new Error('UNEXPECTED_FETCH:' + u);
+  };
+  await assert.rejects(
+    () => publishWechatDraft({
+      markdown: '# SSRF\n\n![x](http://127.0.0.1/secret.png)',
+      appId: 'wx_ssrf',
+      appSecret: 'sec',
+      fetchImpl: ssrfFetch,
+    }),
+    /拒绝访问|内网|保留|禁止|localhost/i
+  );
+  await assert.rejects(
+    () => publishWechatDraft({
+      markdown: '# SSRF\n\n![x](http://169.254.169.254/latest/meta-data/)',
+      appId: 'wx_ssrf',
+      appSecret: 'sec',
+      fetchImpl: ssrfFetch,
+    }),
+    /拒绝访问|内网|保留|禁止|localhost/i
+  );
+  await assert.rejects(
+    () => publishWechatDraft({
+      markdown: '# SSRF\n\n![x](http://localhost:8080/secret.png)',
+      appId: 'wx_ssrf',
+      appSecret: 'sec',
+      fetchImpl: ssrfFetch,
+    }),
+    /拒绝访问|内网|保留|禁止|localhost/i
+  );
+
+  // Secret-keyed token cache: different secret for same appId must trigger a fresh token fetch
+  clearTokenCache();
+  let tokenFetches = 0;
+  let lastDraftArticle = null;
+  const uploadedUrls = [];
+  const tinyPngBuf = generateFallbackCoverPng(10, 10);
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes('stable_token')) {
+      tokenFetches++;
+      return { ok: true, status: 200, text: async () => JSON.stringify({ access_token: 'tok_' + tokenFetches, expires_in: 7200 }) };
+    }
+    if (u.includes('mmbiz.qpic.cn.evil.com')) {
+      uploadedUrls.push(u);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'image/png' }),
+        arrayBuffer: async () => tinyPngBuf.buffer.slice(tinyPngBuf.byteOffset, tinyPngBuf.byteOffset + tinyPngBuf.byteLength),
+      };
+    }
+    if (u.includes('uploadimg')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ url: 'https://mmbiz.qpic.cn/mmbiz_png/real/0' }) };
+    }
+    if (u.includes('add_material')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ media_id: 'cov_1' }) };
+    }
+    if (u.includes('draft/add')) {
+      const body = JSON.parse(init.body);
+      lastDraftArticle = body.articles[0];
+      return { ok: true, status: 200, text: async () => JSON.stringify({ media_id: 'dr_1' }) };
+    }
+    throw new Error('Unexpected fetch: ' + u);
+  };
+
+  // Title with 35 emoji code points (70 UTF-16 units) must truncate cleanly at <= 32 code points without lone surrogates
+  const emojiTitle = '🚀'.repeat(35);
+  await publishWechatDraft({
+    markdown: `# ${emojiTitle}\n\n![spoof](https://mmbiz.qpic.cn.evil.com/a.png)`,
+    appId: 'wx_same',
+    appSecret: 'secret_A',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(Array.from(lastDraftArticle.title).length, 32, 'Title should truncate to 32 Unicode code points');
+  assert.equal(lastDraftArticle.title.includes('\uFFFD'), false);
+  assert(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(lastDraftArticle.title), 'Title must not contain lone surrogate');
+  assert.equal(uploadedUrls.length, 1, 'mmbiz.qpic.cn.evil.com must NOT be treated as WeChat-hosted');
+
+  await publishWechatDraft({
+    markdown: '# 第二篇\n\n内容',
+    autoCover: true,
+    appId: 'wx_same',
+    appSecret: 'secret_B',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(tokenFetches, 2, 'Changing appSecret for the same appId must bypass cached token');
+
+  const hint88000 = formatWechatError(88000, 'without privilege');
+  assert.match(hint88000, /留言|权限/);
+});
+
+test('mopai serve enforces path confinement, allowlist, Host loopback check, and HTTP methods', async () => {
+  const srv = net.createServer();
+  srv.listen(0, '127.0.0.1');
+  await once(srv, 'listening');
+  const port = srv.address().port;
+  srv.close();
+  await once(srv, 'close');
+
+  const child = spawn('node', [path.join(projectRoot, 'bin/mopai.mjs'), 'serve', '--port', String(port)], {
+    cwd: projectRoot,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('mopai serve did not start')), 5000);
+    child.stdout.on('data', (d) => {
+      if (d.toString('utf8').includes(String(port))) { clearTimeout(t); resolve(); }
+    });
+    child.once('exit', (code) => { clearTimeout(t); reject(new Error('mopai serve exited early: ' + code)); });
+  });
+
+  const rawReq = (method, reqPath, host = `127.0.0.1:${port}`) => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers: { Host: host } }, (res) => {
+      res.resume();
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+
+  try {
+    assert.equal((await rawReq('GET', '/')).status, 200);
+    assert.equal((await rawReq('GET', '/%ZZ')).status, 400);
+    assert.equal((await rawReq('GET', '/.git/HEAD')).status, 403);
+    assert.equal((await rawReq('GET', '/%2e%2e%2fpackage.json')).status, 400);
+    assert.equal((await rawReq('GET', '/package.json')).status, 403);
+    assert.equal((await rawReq('GET', '/', 'evil.example.com')).status, 403);
+    assert.equal((await rawReq('POST', '/')).status, 405);
+  } finally {
+    child.kill('SIGTERM');
+    await once(child, 'exit');
+  }
+});
+
+test('mopai-mcp.mjs enforces root allowlist, LSP Content-Type-first framing, size limits, and JSON-RPC 2.0 errors', async () => {
+  const outsideDir = await mkdtemp(path.join(tmpdir(), 'mopai-mcp-outside-'));
+  const outsideFile = path.join(outsideDir, 'secret.md');
+  await writeFile(outsideFile, '# Secret\n', 'utf8');
+
+  const runMcpRaw = (payloadStr, env = process.env) => new Promise((resolve) => {
+    const child = spawn('node', [path.join(projectRoot, 'bin/mopai-mcp.mjs')], {
+      cwd: projectRoot,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d.toString('utf8'); });
+    child.stdin.end(payloadStr);
+    child.once('exit', () => resolve(out));
+  });
+
+  try {
+    // 1. Default cwd rejects reading outside file
+    const denyRaw = await runMcpRaw(JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'extract_outline', arguments: { inputPath: outsideFile } },
+    }) + '\n');
+    const denyMsg = JSON.parse(denyRaw.trim());
+    assert(denyMsg.result?.isError || denyMsg.error, 'Outside path must be rejected when not in MOPAI_ALLOWED_ROOTS');
+
+    // 2. Batch request returns -32600; unknown tool returns -32602
+    const errRaw = await runMcpRaw(
+      JSON.stringify([{ jsonrpc: '2.0', id: 1, method: 'ping' }]) + '\n' +
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'no_such_tool', arguments: {} } }) + '\n'
+    );
+    const errMsgs = errRaw.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(errMsgs[0].error.code, -32600);
+    assert.equal(errMsgs[1].error.code, -32602);
+
+    // 3. Content-Type-first LSP header framing works cleanly
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+    const lspPayload = `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`;
+    const lspOut = await runMcpRaw(lspPayload);
+    assert(lspOut.includes('Content-Length:'), 'LSP request should receive LSP-framed response');
+    const lspJson = JSON.parse(lspOut.slice(lspOut.indexOf('\r\n\r\n') + 4));
+    assert.equal(lspJson.id, 3);
+    assert(Array.isArray(lspJson.result.tools) && lspJson.result.tools.length >= 5);
+
+    // 4. Oversized Content-Length rejected with -32600
+    const overOut = await runMcpRaw('Content-Length: 999999999\r\n\r\n{}');
+    assert(overOut.includes('-32600'), 'Oversized Content-Length must return -32600');
+  } finally {
+    await rm(outsideDir, { recursive: true, force: true });
+  }
 });

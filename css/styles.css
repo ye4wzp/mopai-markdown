@@ -505,6 +505,7 @@ body {
 .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); color: white; box-shadow: 0 2px 8px rgba(79, 110, 247, 0.3); }
 
 .preview-body {
+  position: relative;
   flex: 1;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
@@ -1501,6 +1502,7 @@ body {
   }
   .find-input,
   .find-replace-bar input,
+  .custom-css-editor,
   .ai-input textarea,
   .media-input,
   .media-select,
@@ -2261,7 +2263,16 @@ dialog.native-modal::backdrop {
 }
 @media (max-width: 440px) {
   .xhs-card-stage {
-    zoom: 0.84;
+    transform: scale(0.84);
+    transform-origin: top center;
+    margin-bottom: -76px;
+  }
+}
+@media (max-width: 360px) {
+  .xhs-card-stage {
+    transform: scale(0.74);
+    transform-origin: top center;
+    margin-bottom: -124px;
   }
 }
 
@@ -2670,8 +2681,9 @@ progress.progress-ring {
 @supports not (background-clip: border-area) {
   progress.progress-ring {
     mask-image: radial-gradient(
-      transparent calc(50% - var(--thickness)),
-      black calc(50% - var(--thickness) + 0.5px)
+      farthest-side,
+      transparent calc(100% - var(--thickness)),
+      black calc(100% - var(--thickness) + 0.5px)
     );
     border: 0;
   }
@@ -3370,5 +3382,88 @@ progress.progress-ring {
   .editor-actions {
     width: 100%;
     justify-content: space-between;
+  }
+}
+
+/* ─── 层级、暗色细节、移动端级联兜底与打印样式 ─── */
+.modal-overlay { z-index: 400; }
+.toast { z-index: 500; }
+.doc-switcher-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.preview-body.mobile-preview table {
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+}
+.toast.is-warn { background: #b45309; }
+.toast { background: #047857; }
+.toast.is-loading { background: #3730a3; }
+
+[data-theme="dark"] .editor-action-btn.danger:hover,
+[data-theme="dark"] .history-item-delete:hover {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}
+[data-theme="dark"] .preview-body::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+}
+[data-theme="dark"] .preview-body[data-preview-scheme="light"]::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+}
+[data-theme="dark"] .mermaid-error {
+  color: #f87171;
+}
+.mermaid-error {
+  font-size: 12px;
+  color: #b91c1c;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.08);
+  border: 1px dashed rgba(239, 68, 68, 0.35);
+}
+
+@media (max-width: 768px) {
+  .line-numbers {
+    width: 38px;
+    padding: 14px 0 28px;
+    font-size: 16px;
+    line-height: 1.75;
+  }
+  .line-number {
+    height: 28px;
+    line-height: 28px;
+    font-size: 11px;
+    padding-right: 6px;
+  }
+  .find-replace-bar {
+    gap: 6px;
+    padding: 8px 10px;
+  }
+}
+@media (max-width: 480px) {
+  .media-local-grid {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+  }
+}
+
+@media print {
+  html, body, #app, .main-content, .preview-panel, .preview-body {
+    height: auto !important;
+    overflow: visible !important;
+    display: block !important;
+    background: #ffffff !important;
+  }
+  .header, .theme-bar, .toc-panel, .mobile-tab-bar, .editor-panel,
+  .preview-header, .settings-panel, .ai-panel, .mobile-bottom-bar,
+  .modal-overlay, .toast, .theme-preview-tooltip, dialog {
+    display: none !important;
+  }
+  .preview-body {
+    max-width: 100% !important;
+    padding: 0 !important;
+    box-shadow: none !important;
   }
 }
