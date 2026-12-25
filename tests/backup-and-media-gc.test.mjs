@@ -379,4 +379,10 @@ test('xhs-cards.js validates data URLs strictly', async () => {
   );
   assert.equal(pages.length, 2);
   assert.match(pages[1][0].html, /start="3"/);
+
+  // buildZipBytes strips dot-only / traversal path segments iteratively
+  const zipBytes = xhs.buildZipBytes([{ name: '....//a/../evil.txt', bytes: new Uint8Array([65, 66]) }]);
+  const zipAscii = Buffer.from(zipBytes).toString('latin1');
+  assert(!zipAscii.includes('..'), 'ZIP entry name must never contain .. segments');
+  assert(zipAscii.includes('a/evil.txt'));
 });

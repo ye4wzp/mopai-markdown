@@ -1112,7 +1112,8 @@ async function main() {
           await new Promise(r => setTimeout(r, 120));
           const docItems = Array.from(document.querySelectorAll('.doc-item'));
           const docCount = docItems.length;
-          const prevItem = docItems.find(el => !el.classList.contains('active'));
+          const prevItem = docItems.find(el => !el.classList.contains('active') && el.textContent.includes('开头保留章节'))
+            || docItems.find(el => !el.classList.contains('active'));
           if (prevItem) prevItem.click();
           await new Promise(r => setTimeout(r, 120));
           const restoredDocContent = document.querySelector('.editor-textarea').value;
@@ -1629,6 +1630,231 @@ async function main() {
     assert.equal(secretCheck.result.value.keptKey, 'sk-preserve-local-key', 'Importing includesSecrets:false backup must preserve existing local API keys');
     assert.notEqual(secretCheck.result.value.themeRaw, 'toString', 'Invalid prototype theme name must not be written during import');
     assert.equal(secretCheck.result.value.editorVal, '# 导入后的正文');
+
+    assert.equal(secretCheck.result.value.keptKey, 'sk-preserve-local-key', 'Importing includesSecrets:false backup must preserve existing local API keys');
+    assert.notEqual(secretCheck.result.value.themeRaw, 'toString', 'Invalid prototype theme name must not be written during import');
+    assert.equal(secretCheck.result.value.editorVal, '# 导入后的正文');
+
+    // 9. QA audit 759cbd1 P1/P2/P3 browser E2E regressions:
+    //    Mac code block single <pre>, inline style preservation, CSS escape blocking,
+    //    custom CSS scoping (:has & base64), fence-aware infoCard, theme persistence,
+    //    unchanged updatedAt, .doc-item keyboard delete, legacy v3 media rollback, exportDocx cleanup
+    const qaFixResult = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (async () => {
+          const ta = document.querySelector('.editor-textarea');
+          const setVal = (v) => {
+            ta.value = v;
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+          };
+
+          // 9a. Mac code block single <pre> + inline style (with/without ;) + CSS escape defense + fence-aware info card
+          const mdSample = [
+            '\x60\x60\x60js',
+            'const x = 1;',
+            '\x60\x60\x60',
+            '',
+            '<p id="p-red" style="color:rgb(255, 0, 0);">红字测试</p>',
+            '<p id="p-center" style="text-align:center">居中文字</p>',
+            '<div id="p-esc" style="background: \\\\75rl(https://evil.example/a.png); position: \\\\66ixed; top:0;">ESC</div>',
+            '',
+            ':::info 卡片标题',
+            '\x60\x60\x60',
+            ':::',
+            '\x60\x60\x60',
+            '卡片内后续文字',
+            ':::',
+          ].join('\\n');
+          setVal(mdSample);
+          await new Promise(r => setTimeout(r, 450));
+
+          const preview = document.getElementById('preview-content');
+          const macBlocks = preview.querySelectorAll('.mac-code-block').length;
+          const totalPres = preview.querySelectorAll('pre').length;
+          const macParentTag = preview.querySelector('.mac-code-block')?.parentElement?.tagName || '';
+          const simpleHtml = await window.MoPaiPublishUtils.prepareHtml(preview, { simple: true });
+          const simpleDoc = document.implementation.createHTMLDocument('');
+          simpleDoc.body.innerHTML = simpleHtml;
+          const nestedPreInSimple = Boolean(simpleDoc.querySelector('pre pre'));
+
+          const allNodes = Array.from(preview.querySelectorAll('p, div'));
+          const pRedEl = allNodes.find(el => el.tagName === 'P' && el.textContent.trim() === '红字测试');
+          const pCenterEl = allNodes.find(el => el.tagName === 'P' && el.textContent.trim() === '居中文字');
+          const pEscEl = allNodes.find(el => el.tagName === 'DIV' && el.textContent.trim() === 'ESC');
+          const redColor = pRedEl ? getComputedStyle(pRedEl).color : '';
+          const centerAlign = pCenterEl ? getComputedStyle(pCenterEl).textAlign : '';
+          const escBg = pEscEl ? getComputedStyle(pEscEl).backgroundImage : '';
+          const escPos = pEscEl ? getComputedStyle(pEscEl).position : '';
+          const cardHasAfterFence = Boolean(preview.querySelector('[data-info-card]')?.textContent?.includes('卡片内后续文字'));
+
+          // 9b. scopeCustomCss: blocks :has escape & \\75rl, preserves base64 data:image/png;base64,...
+          Array.from(document.querySelectorAll('.header-btn')).find(b => b.textContent.includes('设置')).click();
+          await new Promise(r => setTimeout(r, 100));
+          const cssTa = document.querySelector('.custom-css-editor');
+          cssTa.value = [
+            'body:has(.preview-body) .header { opacity: 0.42; }',
+            '.preview-body { background-image: url(data:image/png;base64,iVBORw0KGgo=); }',
+            'p { background-image: \\\\75rl(https://evil.example/track.png); }',
+          ].join('\\n');
+          cssTa.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise(r => setTimeout(r, 80));
+          const headerOpacity = getComputedStyle(document.querySelector('.header')).opacity;
+          const scopedStyleText = document.getElementById('custom-user-css')?.textContent || '';
+          // Clear custom CSS and close Settings panel explicitly
+          cssTa.value = '';
+          cssTa.dispatchEvent(new Event('input', { bubbles: true }));
+          Array.from(document.querySelectorAll('.header-btn')).find(b => b.textContent.includes('设置')).click();
+          await new Promise(r => setTimeout(r, 80));
+
+          // 9c. exportDocx exception must clear persistent loading toast
+          window.alert = () => {};
+          window.htmlDocx = { asBlob: () => { throw new Error('Simulated docx crash'); } };
+          document.querySelector('.export-dropdown-wrapper > button').click();
+          await new Promise(r => setTimeout(r, 50));
+          Array.from(document.querySelectorAll('.export-dropdown button')).find(b => b.textContent.includes('导出 Word')).click();
+          await new Promise(r => setTimeout(r, 120));
+          const toastStuckAfterDocxErr = Boolean(document.querySelector('.toast.is-loading'));
+
+          // 9d. Legacy v3 backup rollback must restore IndexedDB media when localStorage.setItem fails
+          const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+          await window.MoPaiMedia.replaceAllLocalImages([
+            { id: 'img_orig', name: 'orig.png', mime: 'image/png', dataUrl: TINY_PNG, createdAt: 1000 },
+          ]);
+          Array.from(document.querySelectorAll('.header-btn')).find(b => b.textContent.includes('设置')).click();
+          await new Promise(r => setTimeout(r, 100));
+          const origLsSet = Storage.prototype.setItem;
+          let failLsOnce = true;
+          Storage.prototype.setItem = function (k, v) {
+            if (failLsOnce && k === 'md-converter-draft') {
+              failLsOnce = false;
+              throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+            }
+            return origLsSet.call(this, k, v);
+          };
+          window.confirm = () => true;
+          const badV3 = JSON.stringify({
+            __mopai_backup: true,
+            version: 3,
+            includesSecrets: false,
+            data: {
+              'md-converter-image-store': JSON.stringify([['img_leaked_on_rollback', TINY_PNG]]),
+              'md-converter-draft': '# should fail quota',
+            },
+          });
+          const impInput = document.querySelector('.settings-panel input[type="file"]');
+          const dtV3 = new DataTransfer();
+          dtV3.items.add(new File([badV3], 'bad-v3.json', { type: 'application/json' }));
+          impInput.files = dtV3.files;
+          impInput.dispatchEvent(new Event('change', { bubbles: true }));
+          await new Promise(r => setTimeout(r, 250));
+          Storage.prototype.setItem = origLsSet;
+          const mediaAfterV3Rollback = (await window.MoPaiMedia.listLocalImages({ strict: true })).map(m => m.id).sort();
+          Array.from(document.querySelectorAll('.header-btn')).find(b => b.textContent.includes('设置')).click();
+
+          // 9e. Opening docs modal without editing must NOT mutate updatedAt; keyboard Enter on delete button must delete, not switch
+          await window.MoPaiDocs.replaceAllDocs([
+            { id: 'ts-doc-new', content: '# 时间戳测试新稿', theme: 'default', createdAt: 1000, updatedAt: 2000 },
+            { id: 'ts-doc-old', content: '# 时间戳测试旧稿', theme: 'default', createdAt: 1000, updatedAt: 1000 },
+          ]);
+          localStorage.setItem('md-converter-active-doc-id', 'ts-doc-new');
+          localStorage.setItem('md-converter-draft', '# 时间戳测试新稿');
+          localStorage.setItem('md-converter-draft-meta', JSON.stringify({ docId: 'ts-doc-new', updatedAt: 2000, dirty: false }));
+          return {
+            macBlocks,
+            totalPres,
+            macParentTag,
+            nestedPreInSimple,
+            redColor,
+            centerAlign,
+            escBg,
+            escPos,
+            cardHasAfterFence,
+            headerOpacity,
+            scopedHasDataUrl: scopedStyleText.includes('data:image/png;base64,iVBORw0KGgo='),
+            scopedBlockedEvilUrl: !scopedStyleText.includes('evil.example'),
+            toastStuckAfterDocxErr,
+            mediaAfterV3Rollback,
+          };
+        })()
+      `,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    assert(!qaFixResult.exceptionDetails, `qaFixResult failed: ${JSON.stringify(qaFixResult.exceptionDetails)}`);
+    const qf = qaFixResult.result.value;
+    assert.equal(qf.macBlocks, 2, 'Expected 2 Mac code blocks (top fence + infoCard inner fence)');
+    assert.equal(qf.totalPres, 2, 'Expected exactly 1 <pre> per Mac code block (no double <pre><code> nesting)');
+    assert.notEqual(qf.macParentTag, 'CODE', 'Mac code block must NOT be wrapped inside <pre><code>');
+    assert.equal(qf.nestedPreInSimple, false, 'Simplified HTML must NOT contain nested <pre><pre>');
+    assert.equal(qf.redColor, 'rgb(255, 0, 0)', 'Inline style with trailing semicolon must stay intact and override theme color');
+    assert.equal(qf.centerAlign, 'center', 'Inline style without trailing semicolon must stay intact');
+    assert.equal(qf.escBg, 'none', 'CSS hex escape \\75rl() in inline style must be blocked');
+    assert.equal(qf.escPos, 'static', 'CSS hex escape position: \\66ixed in inline style must be blocked');
+    assert.equal(qf.cardHasAfterFence, true, '::: inside fenced code block must not close infoCard early');
+    assert.equal(qf.headerOpacity, '1', 'body:has(.preview-body) .header must NOT escape custom CSS scope');
+    assert.equal(qf.scopedHasDataUrl, true, 'Valid base64 data URL in custom CSS must not be truncated at ;base64');
+    assert.equal(qf.scopedBlockedEvilUrl, true, 'CSS hex escape url() in custom CSS must be stripped');
+    assert.equal(qf.toastStuckAfterDocxErr, false, 'exportDocx failure must clear persistent loading toast');
+    assert.deepEqual(qf.mediaAfterV3Rollback, ['img_orig'], 'Failed legacy v3 backup import must roll back IndexedDB media');
+
+    // Reload to test unchanged updatedAt, keyboard delete button in .doc-item, and theme persistence across reload
+    const reloadForThemeAndTs = cdp.onceEvent('Page.loadEventFired');
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await reloadForThemeAndTs;
+    await new Promise(r => setTimeout(r, 400));
+
+    const tsAndThemeStep1 = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (async () => {
+          // Click doc switcher without editing -> updatedAt MUST remain 2000
+          document.querySelector('.doc-switcher-btn').click();
+          await new Promise(r => setTimeout(r, 150));
+          const docsAfterOpen = await window.MoPaiDocs.listDocs({ strict: true });
+          const newDocTsAfterOpen = docsAfterOpen.find(d => d.id === 'ts-doc-new')?.updatedAt;
+
+          // Focus delete button inside .doc-item-actions and dispatch Enter -> outer .doc-item must NOT intercept
+          let confirmCalled = false;
+          window.confirm = () => { confirmCalled = true; return false; };
+          const oldRow = Array.from(document.querySelectorAll('.doc-item')).find(el => el.textContent.includes('时间戳测试旧稿'));
+          const delBtn = oldRow?.querySelector('button[aria-label="删除此文稿"]');
+          delBtn?.focus();
+          delBtn?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          await new Promise(r => setTimeout(r, 100));
+          const modalStillOpenAfterBtnEnter = Boolean(document.querySelector('.docs-list'));
+          const editorStillNewDoc = document.querySelector('.editor-textarea').value.includes('时间戳测试新稿');
+          document.querySelector('.modal-overlay .close-btn')?.click();
+          await new Promise(r => setTimeout(r, 80));
+
+          // Switch theme to 技术风格 (tech), wait briefly for IDB save, then reload
+          Array.from(document.querySelectorAll('.theme-btn')).find(b => b.textContent.includes('技术风格')).click();
+          await new Promise(r => setTimeout(r, 250));
+          return { newDocTsAfterOpen, modalStillOpenAfterBtnEnter, editorStillNewDoc, confirmCalled };
+        })()
+      `,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    assert(!tsAndThemeStep1.exceptionDetails, `tsAndThemeStep1 failed: ${JSON.stringify(tsAndThemeStep1.exceptionDetails)}`);
+    assert.equal(tsAndThemeStep1.result.value.newDocTsAfterOpen, 2000, 'Opening docs modal without editing must NOT mutate updatedAt');
+    assert.equal(tsAndThemeStep1.result.value.modalStillOpenAfterBtnEnter, true, 'Pressing Enter on delete button must NOT close modal via outer switchDoc');
+    assert.equal(tsAndThemeStep1.result.value.editorStillNewDoc, true, 'Pressing Enter on delete button must NOT switch active doc');
+
+    const reloadForThemeVerify = cdp.onceEvent('Page.loadEventFired');
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await reloadForThemeVerify;
+    await new Promise(r => setTimeout(r, 400));
+
+    const themeAfterReload = await cdp.send('Runtime.evaluate', {
+      expression: `
+        (() => ({
+          activeThemeLabel: document.querySelector('.theme-btn.active')?.textContent?.trim() || '',
+          lsTheme: localStorage.getItem('md-converter-theme'),
+        }))()
+      `,
+      returnByValue: true,
+    });
+    assert.equal(themeAfterReload.result.value.lsTheme, 'tech');
+    assert.match(themeAfterReload.result.value.activeThemeLabel, /技术风格/, 'Selected theme must persist across page reload');
 
     cdp.close();
   } finally {

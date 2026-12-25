@@ -28,17 +28,10 @@
   <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"
           integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp"
           crossorigin="anonymous"></script>
-  <!-- Mermaid / html2canvas / html-docx-js 按需懒加载（均保留锁定版本与 SRI，见 js/app.js），大幅降低首屏阻塞 -->
-  <!-- WechatSync 多平台分发 SDK（锁定提交号 + SRI，内容不可变） -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/wechatsync/article-syncjs@774a7604d02d70df5dc97415b8f5bae5df6052ce/dist/styles.css"
-        integrity="sha384-Qc/dh0nTWjrixaJyR+Ti0HOwkMOLOALXTTGLo4MSLr05VeIeV1pQc5/8WiVTAX8h"
-        crossorigin="anonymous">
-  <script src="https://cdn.jsdelivr.net/gh/wechatsync/article-syncjs@774a7604d02d70df5dc97415b8f5bae5df6052ce/dist/main.js"
-          integrity="sha384-Pr+UI0VjjTxIPTZNWuraaXbU3A9YQFXG7fH2Ci+x8pcU4o1wVO+rzLmfVO9TlLdD"
-          crossorigin="anonymous"></script>
+  <!-- Mermaid / html2canvas / html-docx-js / WechatSync SDK 均按需懒加载（保留锁定版本与 SRI，见 js/app.js），避免首屏阻塞与 Vue 版本冲突 -->
   
   <!-- 样式 -->
-  <link rel="stylesheet" href="css/styles.css?v=20261219a">
+  <link rel="stylesheet" href="css/styles.css?v=20261225a">
   
   <!-- Favicon（与品牌 Logo 统一的矢量钢笔尖图标） -->
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%231b2238'/><stop offset='1' stop-color='%233955d9'/></linearGradient></defs><rect width='32' height='32' rx='8' fill='url(%23g)'/><g transform='translate(4 4)' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3 17.5 11.5 15 17.5H9L6.5 11.5 12 3z'/><path d='M12 3v8'/><circle cx='12' cy='11.5' r='1.4' fill='white' stroke='none'/><path d='M8.5 20.5h7'/></g></svg>">
@@ -1179,7 +1172,7 @@
     </div>
 
     <!-- Tab 1: 对话排版 -->
-    <template v-if="aiPanelTab === 'chat'">
+    <div v-if="aiPanelTab === 'chat'" class="ai-chat-pane" role="tabpanel" aria-labelledby="ai-tab-chat">
       <div v-if="!aiReady" class="ai-hint">
         先在
         <span class="inline-icon-badge" aria-hidden="true"><svg class="ui-icon" width="13" height="13"><use href="#mp-i-settings"/></svg></span>
@@ -1227,7 +1220,7 @@
           {{ aiBusy ? '停止' : '发送' }}
         </button>
       </div>
-    </template>
+    </div>
 
     <!-- Tab 2: 去 AI 味（本地多维体检 + 病灶驱动改写 + Diff 对比确认） -->
     <div v-else class="humanize-pane" role="tabpanel" aria-labelledby="ai-tab-humanize">
@@ -1394,9 +1387,9 @@
           <div v-if="humanizeProposal.fidelity && (humanizeProposal.fidelity.total > 0 || humanizeProposal.fidelity.codeBlockLost)" class="humanize-fidelity-bar" :class="humanizeProposal.fidelity.ok ? 'is-ok' : 'is-warn'">
             <svg v-if="humanizeProposal.fidelity.ok" class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#mp-i-check-circle"/></svg>
             <svg v-else class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#mp-i-alert-triangle"/></svg>
-            <span v-if="humanizeProposal.fidelity.ok">事实核验通过：{{ humanizeProposal.fidelity.total }} 项数字/时间/外链完整保留</span>
+            <span v-if="humanizeProposal.fidelity.ok">事实核验通过：{{ humanizeProposal.fidelity.total }} 项数字/时间/外链完整保留{{ humanizeProposal.fidelity.truncated ? '（原文锚点较多，仅核验前 ' + humanizeProposal.fidelity.total + ' 项）' : '' }}</span>
             <span v-else>
-              注意：{{ humanizeProposal.fidelity.codeBlockLost ? '检测到代码块数量减少；' : '' }}{{ humanizeProposal.fidelity.missing.length ? '可能遗漏锚点：' + humanizeProposal.fidelity.missing.slice(0, 4).join('、') : '' }}
+              注意：{{ humanizeProposal.fidelity.codeBlockLost ? '检测到代码块数量减少；' : '' }}{{ humanizeProposal.fidelity.missing.length ? '可能遗漏锚点：' + humanizeProposal.fidelity.missing.slice(0, 4).join('、') : '' }}{{ humanizeProposal.fidelity.truncated ? '（仅核验前 ' + humanizeProposal.fidelity.total + ' 项）' : '' }}
             </span>
           </div>
           <div class="humanize-diff-box">
@@ -1456,7 +1449,7 @@
             <label class="btn" style="font-size:11px;padding:3px 9px;cursor:pointer;">
               <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#mp-i-plus"/></svg>
               添加图片
-              <input type="file" accept="image/*" class="file-input-hidden" @change="handleMediaFileSelect">
+              <input type="file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp" class="file-input-hidden" @change="handleMediaFileSelect">
             </label>
             <button class="btn" style="font-size:11px;padding:3px 9px;" @click="cleanupUnusedLocalImages" :disabled="!localImages.length">
               <svg class="ui-icon" width="13" height="13" aria-hidden="true"><use href="#mp-i-trash"/></svg>
@@ -1522,7 +1515,7 @@
                 <svg class="ui-icon" width="14" height="14" aria-hidden="true"><use href="#mp-i-shrink"/></svg>
                 智能压缩大图
               </div>
-              <div class="toggle-row-desc">超过 150KB 自动限宽 1600px 压缩（自动跳过 GIF 动图与 SVG）</div>
+              <div class="toggle-row-desc">超过 150KB 自动限宽 1600px 压缩（自动跳过 GIF 动图；仅支持 PNG/JPG/GIF/WebP/BMP）</div>
             </div>
             <button type="button" role="switch" :aria-checked="mediaConfig.compress ? 'true' : 'false'" class="toggle-switch" :class="{ active: mediaConfig.compress }" @click="updateMediaConfig({ compress: !mediaConfig.compress })" aria-label="开关智能压缩大图"></button>
           </div>
@@ -1664,7 +1657,7 @@
 
     <div class="xhs-gallery">
       <div class="xhs-card-slot" v-for="card in xhsCards" :key="card.index + '-' + xhsConfig.styleKey + '-' + xhsConfig.ratio">
-        <div class="xhs-card-stage" :data-xhs-card-index="card.index" v-html="card.html"></div>
+        <div class="xhs-card-stage" :data-xhs-card-index="card.index" :data-ratio="xhsConfig.ratio" v-html="card.html"></div>
         <div class="xhs-card-bar">
           <span>{{ card.kind === 'cover' ? '封面 · ' : '' }}第 {{ card.index }} / {{ card.total }} 张</span>
           <button type="button" class="btn" style="font-size:11px;padding:2px 8px;" :disabled="xhsExporting" @click="exportSingleXhsCard(card)">
@@ -1725,15 +1718,17 @@
           v-for="doc in filteredDocsList"
           :key="doc.id"
           class="doc-item"
-          role="button"
-          tabindex="0"
-          :aria-current="doc.id === currentDocId ? 'true' : undefined"
           :class="{ active: doc.id === currentDocId }"
           @click="switchDoc(doc)"
-          @keydown.enter.prevent="switchDoc(doc)"
-          @keydown.space.prevent="switchDoc(doc)"
         >
-          <div class="doc-item-main">
+          <div
+            class="doc-item-main"
+            role="button"
+            tabindex="0"
+            :aria-current="doc.id === currentDocId ? 'true' : undefined"
+            @keydown.enter.prevent="switchDoc(doc)"
+            @keydown.space.prevent="switchDoc(doc)"
+          >
             <div class="doc-item-title-row">
               <span class="doc-item-title">{{ doc.title }}</span>
               <span v-if="doc.id === currentDocId" class="doc-current-pill">当前</span>
@@ -1796,18 +1791,18 @@
 </div>
 
 <!-- 主题 + 模板 + 媒体库 + 小红书卡片 + 去 AI 味引擎 + 多文档草稿箱 + 应用 -->
-<script src="js/themes.js?v=20261219a"></script>
-<script src="js/ai-client.js?v=20261219a"></script>
-<script src="js/humanizer.js?v=20261219a"></script>
-<script src="js/docs-store.js?v=20261219a"></script>
-<script src="js/templates.js?v=20261219a"></script>
-<script src="js/media-store.js?v=20261219a"></script>
-<script src="js/xhs-cards.js?v=20261219a"></script>
-<script src="js/publish-utils.js?v=20261219a"></script>
-<script src="js/app.js?v=20261219a"></script>
+<script src="js/themes.js?v=20261225a"></script>
+<script src="js/ai-client.js?v=20261225a"></script>
+<script src="js/humanizer.js?v=20261225a"></script>
+<script src="js/docs-store.js?v=20261225a"></script>
+<script src="js/templates.js?v=20261225a"></script>
+<script src="js/media-store.js?v=20261225a"></script>
+<script src="js/xhs-cards.js?v=20261225a"></script>
+<script src="js/publish-utils.js?v=20261225a"></script>
+<script src="js/app.js?v=20261225a"></script>
 
 <!-- PWA Service Worker -->
-<script src="js/sw-register.js?v=20261219a"></script>
+<script src="js/sw-register.js?v=20261225a"></script>
 
 </body>
 </html>

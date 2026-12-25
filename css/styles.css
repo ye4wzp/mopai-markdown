@@ -2267,12 +2267,18 @@ dialog.native-modal::backdrop {
     transform-origin: top center;
     margin-bottom: -76px;
   }
+  .xhs-card-stage[data-ratio="1:1"] {
+    margin-bottom: -56px;
+  }
 }
 @media (max-width: 360px) {
   .xhs-card-stage {
     transform: scale(0.74);
     transform-origin: top center;
     margin-bottom: -124px;
+  }
+  .xhs-card-stage[data-ratio="1:1"] {
+    margin-bottom: -92px;
   }
 }
 
@@ -3388,6 +3394,13 @@ progress.progress-ring {
 /* ─── 层级、暗色细节、移动端级联兜底与打印样式 ─── */
 .modal-overlay { z-index: 400; }
 .toast { z-index: 500; }
+.ai-chat-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
 .doc-switcher-btn:disabled {
   opacity: 0.6;
   cursor: not-allowed;

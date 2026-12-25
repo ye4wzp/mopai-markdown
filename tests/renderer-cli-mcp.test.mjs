@@ -4,11 +4,12 @@ import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import http from 'node:http';
 import net from 'node:net';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { extractOutline, listThemes, renderMarkdown, stripFrontmatter } from '../lib/renderer.mjs';
-import { clearTokenCache, formatWechatError, generateFallbackCoverPng, publishWechatDraft } from '../lib/wechat-api.mjs';
+import { clearTokenCache, formatWechatError, generateFallbackCoverPng, isPrivateOrReservedIp, loadImageSource, publishWechatDraft } from '../lib/wechat-api.mjs';
 
 const projectRoot = path.resolve(import.meta.dirname, '..');
 
@@ -256,11 +257,16 @@ test('static assets consistency: CSS variables defined and SW precache covers lo
   assert.match(css, /:root\s*\{[\s\S]*--hover-bg:/, ':root must define --hover-bg');
   assert.match(css, /\[data-theme="dark"\]\s*\{[\s\S]*--hover-bg:/, 'dark theme must define --hover-bg');
 
-  const localRefs = [...html.matchAll(/(?:src|href)="(css\/[^"?]+|js\/[^"?]+)(?:\?[^"]*)?"/g)].map(m => m[1]);
-  assert(localRefs.length >= 8, 'Expected local css/js references in index.html');
+  const verMatch = sw.match(/const\s+ASSET_VER\s*=\s*['"]([^'"]+)['"]/);
+  assert(verMatch, 'service-worker.js should declare ASSET_VER');
+  const resolvedSw = sw.replace(/\$\{ASSET_VER\}/g, verMatch[1]);
+  const localRefs = [...html.matchAll(/(?:src|href)="(css\/[^"]+|js\/[^"]+)"/g)].map(m => m[1]);
+  assert(localRefs.length >= 10, 'Expected local css/js references in index.html');
   for (const ref of localRefs) {
-    assert(sw.includes(`'./${ref}'`), `service-worker.js STATIC_ASSETS should include ./${ref}`);
+    assert(resolvedSw.includes(`./${ref}`), `service-worker.js STATIC_ASSETS should include exact versioned ./${ref}`);
   }
+  assert.doesNotMatch(html, /wechatsync\/article-syncjs/, 'article-syncjs must be lazy-loaded, not render-blocking in index.html');
+  assert.doesNotMatch(sw, /function safeCachePut/, 'service-worker.js must register event.waitUntil synchronously');
 });
 
 test('media-store pure helpers: GitHub CDN URL, JSON path extraction, headers, secret stripping, and custom upload', async () => {
@@ -858,7 +864,139 @@ test('mopai-mcp.mjs enforces root allowlist, LSP Content-Type-first framing, siz
     // 4. Oversized Content-Length rejected with -32600
     const overOut = await runMcpRaw('Content-Length: 999999999\r\n\r\n{}');
     assert(overOut.includes('-32600'), 'Oversized Content-Length must return -32600');
+
+    // 5. Dangling symlink inside allowed root must NOT write outside sandbox
+    const sandboxDir = await mkdtemp(path.join(tmpdir(), 'mopai-mcp-sandbox-'));
+    try {
+      const inMd = path.join(sandboxDir, 'in.md');
+      await writeFile(inMd, '# Hi\n', 'utf8');
+      const pwnedOutside = path.join(outsideDir, 'pwned.html');
+      const danglingLink = path.join(sandboxDir, 'dangling.html');
+      await symlink(pwnedOutside, danglingLink);
+
+      const symRaw = await runMcpRaw(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: { name: 'format_file', arguments: { inputPath: inMd, outputPath: danglingLink } },
+        }) + '\n',
+        { ...process.env, MOPAI_ALLOWED_ROOTS: sandboxDir }
+      );
+      const symMsg = JSON.parse(symRaw.trim());
+      assert(symMsg.result?.isError, 'format_file must reject dangling symlink outputPath');
+      assert.equal(existsSync(pwnedOutside), false, 'Dangling symlink must not create target outside sandbox');
+
+      // 6. stageSlug must be denied when article-assets is outside MOPAI_ALLOWED_ROOTS
+      const stageRaw = await runMcpRaw(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 6,
+          method: 'tools/call',
+          params: { name: 'format_file', arguments: { inputPath: inMd, stageSlug: 'test-escape' } },
+        }) + '\n',
+        { ...process.env, MOPAI_ALLOWED_ROOTS: sandboxDir }
+      );
+      const stageMsg = JSON.parse(stageRaw.trim());
+      assert(stageMsg.result?.isError, 'format_file stageSlug must respect MOPAI_ALLOWED_ROOTS');
+
+      // 7. publish_wechat_draft with markdown-only (no inputPath) must NOT read local files from cwd
+      const envSecret = path.join(outsideDir, 'leak.env');
+      await writeFile(envSecret, 'TOP_SECRET=1\n', 'utf8');
+      const pubNoPathChild = spawn('node', [path.join(projectRoot, 'bin/mopai-mcp.mjs')], {
+        cwd: outsideDir,
+        env: { ...process.env, MOPAI_ALLOWED_ROOTS: sandboxDir, WECHAT_APP_ID: 'x', WECHAT_APP_SECRET: 'y' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let pubOut = '';
+      pubNoPathChild.stdout.on('data', (d) => { pubOut += d.toString('utf8'); });
+      pubNoPathChild.stdin.end(JSON.stringify({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: { name: 'publish_wechat_draft', arguments: { markdown: '# T\n\n![x](leak.env)', cover: 'leak.env', dryRun: false } },
+      }) + '\n');
+      await once(pubNoPathChild, 'exit');
+      const pubMsg = JSON.parse(pubOut.trim());
+      assert(pubMsg.result?.isError, 'publish_wechat_draft must deny reading local files outside MOPAI_ALLOWED_ROOTS');
+    } finally {
+      await rm(sandboxDir, { recursive: true, force: true });
+    }
   } finally {
     await rm(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test('wechat-api.mjs IPv6/hex IPv4-mapped SSRF, strict MIME/magic-byte, and local file-type enforcement', async () => {
+  for (const blocked of [
+    '::1', '[::1]', '::', '::ffff:127.0.0.1', '::ffff:7f00:1', '[::ffff:7f00:1]',
+    '0:0:0:0:0:ffff:7f00:0001', '::ffff:a9fe:a9fe', '198.18.5.36', '192.0.2.1',
+    '64:ff9b::7f00:1', '100::1', '2001:db8::1', '2002:7f00:1::1', 'fe80::1%eth0',
+  ]) {
+    assert.equal(isPrivateOrReservedIp(blocked), true, `Expected ${blocked} to be classified private/reserved`);
+  }
+  assert.equal(isPrivateOrReservedIp('8.8.8.8'), false);
+  assert.equal(isPrivateOrReservedIp('2606:4700:4700::1111'), false);
+
+  await assert.rejects(() => loadImageSource('http://[::1]:8080/a.png'), /拒绝访问|内网|保留|本地/);
+  await assert.rejects(() => loadImageSource('http://[::ffff:127.0.0.1]/a.png'), /拒绝访问|内网|保留|本地/);
+  await assert.rejects(() => loadImageSource('http://198.18.5.36/a.png'), /拒绝访问|内网|保留|本地/);
+
+  // Reject SVG & missing Content-Type & fake PNG bytes over HTTP
+  const svgFetch = async () => ({
+    ok: true, status: 200,
+    headers: new Headers({ 'content-type': 'image/svg+xml' }),
+    arrayBuffer: async () => Buffer.from('<svg/>').buffer,
+  });
+  await assert.rejects(() => loadImageSource('https://example.com/a.svg', { fetchImpl: svgFetch }), /位图图片/);
+
+  const noCtFetch = async () => ({
+    ok: true, status: 200,
+    headers: new Headers(),
+    arrayBuffer: async () => Buffer.from('SECRET').buffer,
+  });
+  await assert.rejects(() => loadImageSource('https://example.com/a.png', { fetchImpl: noCtFetch }), /位图图片/);
+
+  const fakePngFetch = async () => ({
+    ok: true, status: 200,
+    headers: new Headers({ 'content-type': 'image/png' }),
+    arrayBuffer: async () => Buffer.from('NOT_A_PNG_AT_ALL').buffer,
+  });
+  await assert.rejects(() => loadImageSource('https://example.com/a.png', { fetchImpl: fakePngFetch }), /有效的位图图片/);
+
+  // Local non-image file rejected even inside baseDir; baseDir: null disables local reads
+  const dir = await mkdtemp(path.join(tmpdir(), 'mopai-local-img-'));
+  try {
+    await writeFile(path.join(dir, 'secret.env'), 'KEY=1\n', 'utf8');
+    await writeFile(path.join(dir, 'fake.png'), 'not png bytes', 'utf8');
+    await assert.rejects(() => loadImageSource('secret.env', { baseDir: dir }), /非位图图片/);
+    await assert.rejects(() => loadImageSource('fake.png', { baseDir: dir }), /有效的位图图片/);
+    await assert.rejects(() => loadImageSource('fake.png', { baseDir: null }), /拒绝读取本地图片/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('renderer.mjs backslash escapes, code+underscore boundary, safeImgSrc protocol block, and CLI -- outline', async () => {
+  const esc = renderMarkdown('\\`not code\\` and `a`__bold__');
+  assert(!esc.html.includes('<code style=') || !esc.html.includes('not code</code>'), 'Escaped backticks must not create inline code');
+  assert(esc.html.includes('`not code`'));
+  assert.match(esc.html, /<code[^>]*>a<\/code><strong[^>]*>bold<\/strong>/, 'Underscore bold adjacent to inline code should render');
+
+  const badImgs = renderMarkdown('![m](mailto:a@b.com) ![t](tel:12345)');
+  assert(!badImgs.html.includes('mailto:'), 'safeImgSrc must block mailto:');
+  assert(!badImgs.html.includes('tel:'), 'safeImgSrc must block tel:');
+
+  // CLI outline supports -- for dash-prefixed filenames & help lists --font/--size/--no-footnote
+  const helpOut = execFileSync('node', [path.join(projectRoot, 'bin/mopai.mjs'), '--help'], { encoding: 'utf8' });
+  assert(helpOut.includes('--no-footnote') && helpOut.includes('--font'));
+  const dir = await mkdtemp(path.join(tmpdir(), 'mopai-cli-dash-'));
+  try {
+    const dashFile = path.join(dir, '-dash.md');
+    await writeFile(dashFile, '# Dash Title\n\nBody', 'utf8');
+    const out = execFileSync('node', [path.join(projectRoot, 'bin/mopai.mjs'), 'outline', '--json', '--', dashFile], { encoding: 'utf8' });
+    assert.equal(JSON.parse(out).title, 'Dash Title');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });

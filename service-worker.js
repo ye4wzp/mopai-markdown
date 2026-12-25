@@ -2,24 +2,25 @@
 // MoPai 墨排 — Service Worker (PWA 离线支持)
 // ============================================
 
-const CACHE_NAME = 'mopai-v27';
+const CACHE_NAME = 'mopai-v28';
+const ASSET_VER = '20261225a';
 const STATIC_ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png',
-  './css/styles.css',
-  './js/themes.js',
-  './js/ai-client.js',
-  './js/humanizer.js',
-  './js/docs-store.js',
-  './js/templates.js',
-  './js/media-store.js',
-  './js/xhs-cards.js',
-  './js/publish-utils.js',
-  './js/app.js',
-  './js/sw-register.js',
+  `./css/styles.css?v=${ASSET_VER}`,
+  `./js/themes.js?v=${ASSET_VER}`,
+  `./js/ai-client.js?v=${ASSET_VER}`,
+  `./js/humanizer.js?v=${ASSET_VER}`,
+  `./js/docs-store.js?v=${ASSET_VER}`,
+  `./js/templates.js?v=${ASSET_VER}`,
+  `./js/media-store.js?v=${ASSET_VER}`,
+  `./js/xhs-cards.js?v=${ASSET_VER}`,
+  `./js/publish-utils.js?v=${ASSET_VER}`,
+  `./js/app.js?v=${ASSET_VER}`,
+  `./js/sw-register.js?v=${ASSET_VER}`,
 ];
 
 const STATIC_EXT_RE = /\.(?:html|css|js|mjs|json|png|jpg|jpeg|gif|webp|svg|ico|woff|woff2|webmanifest)$/i;
@@ -44,11 +45,7 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-function safeCachePut(event, cache, key, response) {
-  event.waitUntil(cache.put(key, response).catch(() => {}));
-}
-
-// 请求拦截
+// 请求拦截（所有 event.waitUntil 均在同步回调阶段注册，避免响应结算后触发 InvalidStateError）
 self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
@@ -65,33 +62,44 @@ self.addEventListener('fetch', (event) => {
 
   // HTML 导航：network-first；统一以 ./index.html 为缓存键，避免把 ?load= 查询参数持久化进 Cache Storage
   if (req.mode === 'navigate' && isSameOrigin) {
+    let finishBg;
+    const bgWork = new Promise((resolve) => { finishBg = resolve; });
+    event.waitUntil(bgWork);
     event.respondWith(
       fetch(req).then((response) => {
         if (response.ok) {
           const clone = response.clone();
-          event.waitUntil(
-            caches.open(CACHE_NAME).then((cache) => cache.put('./index.html', clone)).catch(() => {})
-          );
+          caches.open(CACHE_NAME)
+            .then((cache) => cache.put('./index.html', clone))
+            .catch(() => {})
+            .finally(finishBg);
+        } else {
+          finishBg();
         }
         return response;
-      }).catch(() =>
-        caches.match('./index.html').then((cached) => cached || offlineResponse())
-      )
+      }).catch(() => {
+        finishBg();
+        return caches.match('./index.html').then((cached) => cached || offlineResponse());
+      })
     );
     return;
   }
 
-  // CDN 资源（严格按 origin 匹配，防止 cdn.jsdelivr.net.evil.com 前缀绕过）
+  // CDN 资源（严格按 origin 匹配，SWR 后台更新在同步阶段注册 waitUntil）
   if (CDN_ORIGINS.has(url.origin)) {
+    const revalidate = caches.open(CACHE_NAME).then((cache) =>
+      fetch(req).then((response) => {
+        if (response.ok) {
+          return cache.put(req, response.clone()).then(() => response).catch(() => response);
+        }
+        return response;
+      }).catch(() => null)
+    );
+    event.waitUntil(revalidate);
     event.respondWith(
-      caches.open(CACHE_NAME).then(async (cache) => {
-        const cached = await cache.match(req);
-        const fetched = fetch(req).then((response) => {
-          if (response.ok) safeCachePut(event, cache, req, response.clone());
-          return response;
-        }).catch(() => null);
-        return cached || (await fetched) || offlineResponse();
-      })
+      caches.open(CACHE_NAME)
+        .then((cache) => cache.match(req))
+        .then((cached) => cached || revalidate.then((net) => net || offlineResponse()))
     );
     return;
   }
@@ -102,15 +110,20 @@ self.addEventListener('fetch', (event) => {
   // 仅对同源静态资源启用缓存
   if (url.pathname !== '/' && !STATIC_EXT_RE.test(url.pathname)) return;
 
+  const revalidate = caches.open(CACHE_NAME).then((cache) =>
+    fetch(req).then((response) => {
+      if (response.ok) {
+        return cache.put(req, response.clone()).then(() => response).catch(() => response);
+      }
+      return response;
+    }).catch(() => null)
+  );
+  event.waitUntil(revalidate);
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       const exactCached = await cache.match(req);
-      const fetched = fetch(req).then((response) => {
-        if (response.ok) safeCachePut(event, cache, req, response.clone());
-        return response;
-      }).catch(() => null);
       if (exactCached) return exactCached;
-      const net = await fetched;
+      const net = await revalidate;
       if (net) return net;
       const fallback = await cache.match(req, { ignoreSearch: true });
       return fallback || offlineResponse();

@@ -150,6 +150,135 @@ function isLightHexColor(hex) {
 }
 
 // 按需懒加载重型第三方脚本（保留版本锁定 + SRI 校验，避免首屏阻塞）
+const WECHATSYNC_UI_CSS = {
+  href: 'https://cdn.jsdelivr.net/gh/wechatsync/article-syncjs@774a7604d02d70df5dc97415b8f5bae5df6052ce/dist/styles.css',
+  integrity: 'sha384-Qc/dh0nTWjrixaJyR+Ti0HOwkMOLOALXTTGLo4MSLr05VeIeV1pQc5/8WiVTAX8h',
+};
+const WECHATSYNC_UI_JS = {
+  src: 'https://cdn.jsdelivr.net/gh/wechatsync/article-syncjs@774a7604d02d70df5dc97415b8f5bae5df6052ce/dist/main.js',
+  integrity: 'sha384-Pr+UI0VjjTxIPTZNWuraaXbU3A9YQFXG7fH2Ci+x8pcU4o1wVO+rzLmfVO9TlLdD',
+};
+let wechatSyncUiPromise = null;
+function loadWechatSyncUi() {
+  if (typeof window.syncPost === 'function') return Promise.resolve(window.syncPost);
+  if (wechatSyncUiPromise) return wechatSyncUiPromise;
+  wechatSyncUiPromise = new Promise((resolve, reject) => {
+    if (!document.querySelector('link[data-mopai-wechatsync-css]')) {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = WECHATSYNC_UI_CSS.href;
+      link.integrity = WECHATSYNC_UI_CSS.integrity;
+      link.crossOrigin = 'anonymous';
+      link.setAttribute('data-mopai-wechatsync-css', '1');
+      document.head.appendChild(link);
+    }
+    // 临时隐藏 Vue 3 的 window.Vue，避免 article-syncjs 内置 Vue 2 / Element UI 误调用 Vue.component 崩溃
+    const savedVue = window.Vue;
+    const hadVue = Object.prototype.hasOwnProperty.call(window, 'Vue');
+    const restoreVue = () => {
+      try {
+        if (hadVue) window.Vue = savedVue;
+      } catch {}
+    };
+    try { window.Vue = undefined; } catch {}
+    const script = document.createElement('script');
+    script.src = WECHATSYNC_UI_JS.src;
+    script.integrity = WECHATSYNC_UI_JS.integrity;
+    script.crossOrigin = 'anonymous';
+    script.onload = () => {
+      restoreVue();
+      if (typeof window.syncPost === 'function') resolve(window.syncPost);
+      else { wechatSyncUiPromise = null; reject(new Error('WechatSync SDK 加载后未注册 syncPost')); }
+    };
+    script.onerror = () => {
+      restoreVue();
+      wechatSyncUiPromise = null;
+      reject(new Error('WechatSync SDK CDN 加载失败，请检查网络连接'));
+    };
+    document.body.appendChild(script);
+  });
+  return wechatSyncUiPromise;
+}
+
+function decodeCssEscapes(str) {
+  return String(str || '')
+    .replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?/g, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff) return '\uFFFD';
+      try { return String.fromCodePoint(cp); } catch { return '\uFFFD'; }
+    })
+    .replace(/\\([^\r\n\f0-9a-fA-F])/g, '$1');
+}
+
+function splitCssDeclarations(raw) {
+  const s = String(raw || '');
+  const out = [];
+  let start = 0;
+  let quote = '';
+  let parenDepth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length) { i++; continue; }
+    if (quote) {
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') { parenDepth++; continue; }
+    if (ch === ')' && parenDepth > 0) { parenDepth--; continue; }
+    if (ch === ';' && parenDepth === 0) {
+      out.push(s.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = s.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function isDangerousCssDecl(decl, { allowDataRasterUrl = false, blockPositionFixed = false } = {}) {
+  if (!decl) return true;
+  const noComments = decl.replace(/\/\*[\s\S]*?\*\//g, '');
+  const decoded = decodeCssEscapes(noComments);
+  const checkBoth = (re) => re.test(noComments) || re.test(decoded);
+  if (checkBoth(/(?:@import|expression\s*\(|behavior\s*:|-moz-binding\s*:|javascript\s*:|vbscript\s*:|(?:-webkit-)?image-set\s*\()/i)) {
+    return true;
+  }
+  if (blockPositionFixed && checkBoth(/(?:^|\s)position\s*:\s*fixed(?:\s|!|$)/i)) {
+    return true;
+  }
+  if (checkBoth(/url\s*\(/i)) {
+    if (!allowDataRasterUrl) return true;
+    // 仅允许规范位图 base64 data URL，且禁止在单个声明内混入其他 url()
+    const urlCalls = decoded.match(/url\s*\([^)]*\)/gi) || [];
+    if (!urlCalls.length) return true;
+    for (const call of urlCalls) {
+      if (!/^url\s*\(\s*(['"]?)data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=\s]+\1\s*\)$/i.test(call.trim())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function appendCssStyles(...parts) {
+  const out = [];
+  for (const part of parts) {
+    const s = String(part || '').trim();
+    if (!s) continue;
+    out.push(s.endsWith(';') ? s : s + ';');
+  }
+  return out.join(' ');
+}
+
+function openExternalBlankWindow(url) {
+  const win = window.open(url, '_blank');
+  if (win && typeof win === 'object') {
+    try { win.opener = null; } catch {}
+  }
+  return win;
+}
+
 const LAZY_LIBS = {
   mermaid: {
     global: 'mermaid',
@@ -268,6 +397,7 @@ const app = createApp({
     let isExportingBackup = false;
     let isImportingBackup = false;
     let exportingImage = false;
+    let exportingDocx = false;
     let docSessionToken = 1;
     let docReplaceToken = 1;
     let docsInitPromise = null;
@@ -279,6 +409,7 @@ const app = createApp({
     let xhsAuthorTimer = null;
     let mermaidRenderSeq = 0;
     let mermaidLastTheme = null;
+    let mermaidPendingPromise = null;
     let imageRefreshSeq = 0;
     let domPurifyWarned = false;
 
@@ -568,6 +699,9 @@ const app = createApp({
         doRender();
         await nextTick();
       }
+      if (mermaidPendingPromise) {
+        try { await mermaidPendingPromise; } catch {}
+      }
     }
 
     // ─── 图片热缓存（内存 Map 用于同步渲染展开，持久化由 IndexedDB 承载）──────────
@@ -732,12 +866,9 @@ const app = createApp({
           }
           if (domPurifyMode === 'user' && node.hasAttribute && node.hasAttribute('style')) {
             const rawStyle = node.getAttribute('style') || '';
-            const cleaned = rawStyle
-              .split(';')
-              .map((d) => d.trim())
-              .filter((d) => d && !/(?:url\s*\(|@import|expression\s*\(|behavior\s*:|-moz-binding|position\s*:\s*fixed|javascript\s*:|vbscript\s*:)/i.test(d.replace(/\/\*[\s\S]*?\*\//g, '')))
-              .join('; ');
-            if (cleaned) node.setAttribute('style', cleaned);
+            const cleanedDecls = splitCssDeclarations(rawStyle)
+              .filter((d) => !isDangerousCssDecl(d, { allowDataRasterUrl: false, blockPositionFixed: true }));
+            if (cleanedDecls.length) node.setAttribute('style', cleanedDecls.join('; ') + ';');
             else node.removeAttribute('style');
           }
         }
@@ -770,39 +901,41 @@ const app = createApp({
       }
     }
 
-    // ─── Markdown-it 初始化 ──────────────
+    // ─── Markdown-it 初始化（将 Mac 代码块与 Mermaid 统一在 fence 规则输出，避免双重 <pre><code> 嵌套）───
+    function installFenceRule(inst) {
+      inst.renderer.rules.fence = (tokens, idx) => {
+        const token = tokens[idx];
+        const info = (token.info || '').trim();
+        const lang = info ? info.split(/\s+/)[0] : '';
+        if (lang.toLowerCase() === 'mermaid') {
+          return `<div class="mermaid-placeholder">${inst.utils.escapeHtml(token.content)}</div>\n`;
+        }
+        const langLabel = inst.utils.escapeHtml(lang || 'code');
+        let highlighted = '';
+        if (lang && typeof hljs !== 'undefined' && hljs.getLanguage(lang)) {
+          try {
+            highlighted = hljs.highlight(token.content, { language: lang }).value;
+          } catch (_) {
+            highlighted = inst.utils.escapeHtml(token.content);
+          }
+        } else {
+          highlighted = inst.utils.escapeHtml(token.content);
+        }
+        if (macCodeBlock.value) {
+          return `<div class="mac-code-block"><div class="mac-code-header"><span class="mac-dot red"></span><span class="mac-dot yellow"></span><span class="mac-dot green"></span><span class="mac-code-lang">${langLabel}</span></div><pre style="margin:0;"><code>${highlighted}</code></pre></div>\n`;
+        }
+        return `<pre><code>${highlighted}</code></pre>\n`;
+      };
+    }
+
     function createMarkdownItInstance(allowHtml) {
       const inst = window.markdownit({
         html: allowHtml,
         breaks: true,
         linkify: true,
         typographer: true,
-        highlight: function (str, lang) {
-          const langLabel = inst.utils.escapeHtml(lang || 'code');
-          let highlighted = '';
-          if (lang && typeof hljs !== 'undefined' && hljs.getLanguage(lang)) {
-            try {
-              highlighted = hljs.highlight(str, { language: lang }).value;
-            } catch (_) {
-              highlighted = inst.utils.escapeHtml(str);
-            }
-          } else {
-            highlighted = inst.utils.escapeHtml(str);
-          }
-          if (macCodeBlock.value) {
-            return `<div class="mac-code-block">
-              <div class="mac-code-header">
-                <span class="mac-dot red"></span>
-                <span class="mac-dot yellow"></span>
-                <span class="mac-dot green"></span>
-                <span class="mac-code-lang">${langLabel}</span>
-              </div>
-              <pre style="margin:0;"><code>${highlighted}</code></pre>
-            </div>`;
-          }
-          return `<pre><code>${highlighted}</code></pre>`;
-        }
       });
+      installFenceRule(inst);
       return inst;
     }
     const md = createMarkdownItInstance(true);
@@ -812,13 +945,6 @@ const app = createApp({
         mdSafe = createMarkdownItInstance(false);
         mdSafe.use(infoCardPlugin);
         mdSafe.use(taskListPlugin);
-        const defFence = mdSafe.renderer.rules.fence.bind(mdSafe.renderer.rules);
-        mdSafe.renderer.rules.fence = (tokens, idx, options, env, slf) => {
-          if (tokens[idx].info.trim().toLowerCase() === 'mermaid') {
-            return `<div class="mermaid-placeholder">${mdSafe.utils.escapeHtml(tokens[idx].content)}</div>`;
-          }
-          return defFence(tokens, idx, options, env, slf);
-        };
       }
       return mdSafe;
     }
@@ -841,10 +967,17 @@ const app = createApp({
 
         let nextLine = startLine + 1;
         let closed = false;
+        let innerFence = null;
         while (nextLine < endLine) {
           const pos = state.bMarks[nextLine] + state.tShift[nextLine];
           const max = state.eMarks[nextLine];
-          if (state.src.slice(pos, max).trim() === ':::') {
+          const trimmed = state.src.slice(pos, max).trim();
+          const fm = trimmed.match(/^(`{3,}|~{3,})/);
+          if (fm) {
+            const marker = fm[1];
+            if (!innerFence) innerFence = { ch: marker[0], len: marker.length };
+            else if (marker[0] === innerFence.ch && marker.length >= innerFence.len && trimmed === marker) innerFence = null;
+          } else if (!innerFence && trimmed === ':::') {
             closed = true;
             break;
           }
@@ -904,15 +1037,6 @@ const app = createApp({
       });
     }
     md.use(taskListPlugin);
-
-    // ─── Mermaid 代码块 → 占位符（避开高亮/代码块样式，渲染见 renderMermaidDiagrams）──
-    const defaultFence = md.renderer.rules.fence.bind(md.renderer.rules);
-    md.renderer.rules.fence = (tokens, idx, options, env, slf) => {
-      if (tokens[idx].info.trim().toLowerCase() === 'mermaid') {
-        return `<div class="mermaid-placeholder">${md.utils.escapeHtml(tokens[idx].content)}</div>`;
-      }
-      return defaultFence(tokens, idx, options, env, slf);
-    };
 
     // ─── 微信链接转脚注（直接操作传入的 DOM 节点，保留链接内部行内样式） ──────────────────
     function convertLinksToFootnotesEl(root, themeObj) {
@@ -992,48 +1116,54 @@ const app = createApp({
     }
 
     // ─── Mermaid 渲染（按需懒加载 + 作用于已挂载的预览 DOM）──────────
-    async function renderMermaidDiagrams() {
-      if (!window.DOMPurify) return;
+    function renderMermaidDiagrams() {
+      if (!window.DOMPurify) return Promise.resolve();
       const preview = document.getElementById('preview-content');
-      if (!preview) return;
+      if (!preview) return Promise.resolve();
       const placeholders = preview.querySelectorAll('.mermaid-placeholder');
-      if (!placeholders.length) return;
+      if (!placeholders.length) return Promise.resolve();
       const seq = ++mermaidRenderSeq;
-      try {
-        const mermaidLib = await loadLazyLib('mermaid');
-        if (seq !== mermaidRenderSeq) return;
-        const desiredTheme = currentThemeIsDark.value ? 'dark' : 'default';
-        if (mermaidLastTheme !== desiredTheme) {
-          mermaidLib.initialize({
-            startOnLoad: false,
-            theme: desiredTheme,
-            securityLevel: 'strict',
-            flowchart: { htmlLabels: false },
-          });
-          mermaidLastTheme = desiredTheme;
-        }
-        for (const el of placeholders) {
-          if (seq !== mermaidRenderSeq || !el.isConnected) return;
-          const code = el.textContent.trim();
-          if (!code) continue;
-          try {
-            const id = 'mermaid-' + Math.random().toString(36).slice(2, 9);
-            const { svg } = await mermaidLib.render(id, code);
-            if (seq !== mermaidRenderSeq || !el.isConnected) return;
-            el.innerHTML = sanitizeHtml(svg, 'mermaid') || '';
-            el.classList.remove('mermaid-placeholder');
-            el.classList.add('mermaid-diagram');
-          } catch (err) {
-            if (seq !== mermaidRenderSeq || !el.isConnected) return;
-            const msg = document.createElement('div');
-            msg.className = 'mermaid-error';
-            msg.textContent = 'Mermaid 语法错误：' + ((err && err.message) ? String(err.message).slice(0, 140) : '无法渲染图表');
-            el.replaceChildren(msg);
+      const task = (async () => {
+        try {
+          const mermaidLib = await loadLazyLib('mermaid');
+          if (seq !== mermaidRenderSeq) return;
+          const desiredTheme = currentThemeIsDark.value ? 'dark' : 'default';
+          if (mermaidLastTheme !== desiredTheme) {
+            mermaidLib.initialize({
+              startOnLoad: false,
+              theme: desiredTheme,
+              securityLevel: 'strict',
+              flowchart: { htmlLabels: false },
+            });
+            mermaidLastTheme = desiredTheme;
           }
+          for (const el of placeholders) {
+            if (seq !== mermaidRenderSeq || !el.isConnected) return;
+            const code = el.textContent.trim();
+            if (!code) continue;
+            try {
+              const id = 'mermaid-' + Math.random().toString(36).slice(2, 9);
+              const { svg } = await mermaidLib.render(id, code);
+              if (seq !== mermaidRenderSeq || !el.isConnected) return;
+              el.innerHTML = sanitizeHtml(svg, 'mermaid') || '';
+              el.classList.remove('mermaid-placeholder');
+              el.classList.add('mermaid-diagram');
+            } catch (err) {
+              if (seq !== mermaidRenderSeq || !el.isConnected) return;
+              const msg = document.createElement('div');
+              msg.className = 'mermaid-error';
+              msg.textContent = 'Mermaid 语法错误：' + ((err && err.message) ? String(err.message).slice(0, 140) : '无法渲染图表');
+              el.replaceChildren(msg);
+            }
+          }
+        } catch (err) {
+          console.warn('Mermaid 加载失败:', err);
+        } finally {
+          if (mermaidPendingPromise === task) mermaidPendingPromise = null;
         }
-      } catch (err) {
-        console.warn('Mermaid 加载失败:', err);
-      }
+      })();
+      mermaidPendingPromise = task;
+      return task;
     }
 
     // 初始渲染
@@ -1138,9 +1268,10 @@ const app = createApp({
           .replace(/\{\{PRIMARY_BG\}\}/g, primaryBg);
         wrapper.querySelectorAll(tag).forEach(el => {
           const inCard = Boolean(el.closest('[data-info-card]'));
-          // 信息卡片内的段落保留卡片自有语义色与紧凑间距
+          const existingStyle = el.getAttribute('style') || '';
+          // 信息卡片内的段落保留卡片自有语义色与紧凑间距，并保留用户显式行内样式
           if (tag === 'p' && inCard) {
-            el.setAttribute('style', 'margin: 6px 0; line-height: 1.7;');
+            el.setAttribute('style', appendCssStyles('margin: 6px 0; line-height: 1.7;', existingStyle));
             return;
           }
           // 信息卡片内其余元素（列表/链接/标题等）去除主题 color 覆写，避免暗色主题浅底浅字
@@ -1151,12 +1282,8 @@ const app = createApp({
           if (tag === 'li' && el.hasAttribute('data-task-item')) {
             extra = 'list-style-type: none; margin-left: -18px;';
           }
-          const existingStyle = el.getAttribute('style') || '';
-          if (tag === 'th' || tag === 'td') {
-            el.setAttribute('style', effectiveResolved + extra + existingStyle);
-          } else {
-            el.setAttribute('style', existingStyle + effectiveResolved + extra);
-          }
+          // 始终确保以分号分隔，且用户显式行内样式置后覆盖主题默认值
+          el.setAttribute('style', appendCssStyles(effectiveResolved, extra, existingStyle));
         });
       }
 
@@ -1253,6 +1380,10 @@ const app = createApp({
       if (!hasOwn(themes, key)) return;
       currentTheme.value = key;
       lsSet('md-converter-theme', key);
+      // 立即同步主题到 IndexedDB 当前文稿，避免刷新时被旧 match.theme 回退覆盖
+      if (!injectParam && docsHelper && !isRestoringBackup) {
+        persistActiveDocNow().catch(() => {});
+      }
     }
 
     // ─── 主题悬浮预览（fixed 定位 + 缓存 + 消毒） ──────────────────
@@ -1472,6 +1603,8 @@ const app = createApp({
     function clearEditor() {
       if (markdownText.value.trim() === '') return;
       if (confirm('确定要清空编辑器内容吗？')) {
+        docSessionToken++;
+        docReplaceToken++;
         breakUndoCoalesce();
         resetSelectionState();
         markdownText.value = '';
@@ -1493,21 +1626,40 @@ const app = createApp({
       }
     }
 
-    function handleDrop(event) {
+    async function handleDrop(event) {
       event.preventDefault();
       isDragging.value = false;
-      const files = event.dataTransfer?.files;
-      if (!files) return;
-      for (const file of files) {
-        if (file.type.startsWith('image/')) {
-          insertImageFromFile(file);
-          return;
+      const files = Array.from(event.dataTransfer?.files || []);
+      if (!files.length) return;
+      const mdFile = files.find((f) => /\.(?:md|markdown)$/i.test(f.name || ''));
+      const imageFiles = files.filter((f) => {
+        const t = String(f.type || '').toLowerCase();
+        return t.startsWith('image/') || /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(f.name || '');
+      });
+      if (imageFiles.length) {
+        for (const imgFile of imageFiles) {
+          await insertImageFromFile(imgFile);
         }
-        if (/\.(?:md|markdown)$/i.test(file.name)) {
-          readMarkdownFileIntoEditor(file);
-          return;
-        }
+        return;
       }
+      if (mdFile) {
+        readMarkdownFileIntoEditor(mdFile);
+      }
+    }
+
+    function inferRasterMimeFromFile(file) {
+      const rawType = String(file?.type || '').trim().toLowerCase().replace('image/jpg', 'image/jpeg');
+      if (rawType) return rawType;
+      const ext = String(file?.name || '').toLowerCase().match(/\.(png|jpe?g|gif|webp|bmp)$/);
+      if (!ext) return '';
+      return {
+        png: 'image/png',
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        gif: 'image/gif',
+        webp: 'image/webp',
+        bmp: 'image/bmp',
+      }[ext[1]] || '';
     }
 
     function insertTextAtCursor(snippet) {
@@ -1521,7 +1673,8 @@ const app = createApp({
 
     async function insertImageFromFile(file, insertIntoEditor = true) {
       if (!file) return;
-      if (mediaHelper?.ALLOWED_RASTER_MIMES && !mediaHelper.ALLOWED_RASTER_MIMES.has(file.type)) {
+      const resolvedMime = inferRasterMimeFromFile(file);
+      if (mediaHelper?.ALLOWED_RASTER_MIMES && !mediaHelper.ALLOWED_RASTER_MIMES.has(resolvedMime)) {
         alert('仅支持 PNG / JPG / GIF / WebP / BMP 光栅图片格式');
         return;
       }
@@ -1767,10 +1920,15 @@ const app = createApp({
         .map((sel) => {
           const s = sel.trim();
           if (!s) return '';
-          if (/(?:^|[\s>+~])(?:\.preview-body|#preview-content)(?=$|[\s>+~:.\[#])/.test(s)) return s;
+          // 仅当选择器首段即为 .preview-body / #preview-content 且未通过 +/~/:has 逃逸到外部兄弟/祖先元素时才视为已限定作用域
+          if (/^(?:\.preview-body|#preview-content)(?=$|\s|>|[:.\[#])/.test(s) &&
+              !/^(?:\.preview-body|#preview-content)[^ >]*\s*[+~]/.test(s) &&
+              !/:has\s*\(/i.test(s)) {
+            return s;
+          }
           if (/^(?:html|body|:root)$/i.test(s)) return '.preview-body';
-          if (/^(?:html|body|:root)(?=[\s>+~])/i.test(s)) {
-            return s.replace(/^(?:html|body|:root)/i, '.preview-body');
+          if (/^(?:html|body|:root)\s+/i.test(s) && !/:has\s*\(/i.test(s)) {
+            return s.replace(/^(?:html|body|:root)\s+/i, '.preview-body ');
           }
           return '.preview-body ' + s;
         })
@@ -1779,15 +1937,8 @@ const app = createApp({
     }
 
     function sanitizeCssBlockBody(body) {
-      return body
-        .split(';')
-        .map((decl) => decl.trim())
-        .filter((decl) => {
-          if (!decl) return false;
-          if (/(?:expression\s*\(|behavior\s*:|-moz-binding\s*:|javascript\s*:|vbscript\s*:)/i.test(decl)) return false;
-          if (/url\s*\(\s*['"]?\s*(?!data:image\/(?:png|jpe?g|gif|webp);base64,)/i.test(decl)) return false;
-          return true;
-        })
+      return splitCssDeclarations(body)
+        .filter((decl) => !isDangerousCssDecl(decl, { allowDataRasterUrl: true, blockPositionFixed: false }))
         .join('; ');
     }
 
@@ -1798,16 +1949,31 @@ const app = createApp({
       let out = '';
       let i = 0;
       const len = cleaned.length;
+      const advancePastQuotes = (idx) => {
+        const q = cleaned[idx++];
+        while (idx < len) {
+          if (cleaned[idx] === '\\' && idx + 1 < len) { idx += 2; continue; }
+          if (cleaned[idx] === q) { idx++; break; }
+          idx++;
+        }
+        return idx;
+      };
       while (i < len) {
         while (i < len && /\s/.test(cleaned[i])) i++;
         if (i >= len) break;
         const start = i;
-        while (i < len && cleaned[i] !== '{' && cleaned[i] !== '}') i++;
+        while (i < len && cleaned[i] !== '{' && cleaned[i] !== '}') {
+          if (cleaned[i] === '"' || cleaned[i] === "'") { i = advancePastQuotes(i); continue; }
+          if (cleaned[i] === '\\' && i + 1 < len) { i += 2; continue; }
+          i++;
+        }
         if (i >= len || cleaned[i] === '}') { i++; continue; }
         const prelude = cleaned.slice(start, i).trim();
         let depth = 1;
         const bodyStart = ++i;
         while (i < len && depth > 0) {
+          if (cleaned[i] === '"' || cleaned[i] === "'") { i = advancePastQuotes(i); continue; }
+          if (cleaned[i] === '\\' && i + 1 < len) { i += 2; continue; }
           if (cleaned[i] === '{') depth++;
           else if (cleaned[i] === '}') depth--;
           i++;
@@ -1939,14 +2105,29 @@ ${EXPORT_CSP_META}
         alert('导出失败: ' + e.message);
         return;
       }
-      // 保存原始样式与滚动位置，临时展开全部内容
+      // 保存原始样式与滚动位置，临时展开全部内容（兼容移动端编辑态预览面板隐藏）
       const parent = previewEl.parentElement;
-      const origParentOverflow = parent ? parent.style.overflow : '';
-      const origParentHeight = parent ? parent.style.height : '';
+      const origParentStyle = parent ? {
+        display: parent.style.display,
+        position: parent.style.position,
+        left: parent.style.left,
+        top: parent.style.top,
+        width: parent.style.width,
+        overflow: parent.style.overflow,
+        height: parent.style.height,
+      } : null;
       const origElOverflow = previewEl.style.overflow;
       const origElHeight = previewEl.style.height;
       const origScrollTop = previewEl.scrollTop;
+      const wasHidden = parent && window.getComputedStyle(parent).display === 'none';
       if (parent) {
+        if (wasHidden) {
+          parent.style.display = 'flex';
+          parent.style.position = 'fixed';
+          parent.style.left = '-9999px';
+          parent.style.top = '0';
+          parent.style.width = Math.max(375, window.innerWidth || 375) + 'px';
+        }
         parent.style.overflow = 'visible';
         parent.style.height = 'auto';
       }
@@ -1968,6 +2149,7 @@ ${EXPORT_CSP_META}
           backgroundColor: bgColor,
           logging: false,
           scrollY: 0,
+          width: w,
           height: h,
           windowHeight: h,
         });
@@ -1985,9 +2167,14 @@ ${EXPORT_CSP_META}
       } finally {
         previewEl.style.overflow = origElOverflow;
         previewEl.style.height = origElHeight;
-        if (parent) {
-          parent.style.overflow = origParentOverflow;
-          parent.style.height = origParentHeight;
+        if (parent && origParentStyle) {
+          parent.style.display = origParentStyle.display;
+          parent.style.position = origParentStyle.position;
+          parent.style.left = origParentStyle.left;
+          parent.style.top = origParentStyle.top;
+          parent.style.width = origParentStyle.width;
+          parent.style.overflow = origParentStyle.overflow;
+          parent.style.height = origParentStyle.height;
         }
         previewEl.scrollTop = origScrollTop;
         exportingImage = false;
@@ -1996,28 +2183,32 @@ ${EXPORT_CSP_META}
 
     // ─── 导出 Word（按需加载 html-docx-js） ────────────────────
     async function exportDocx() {
+      if (exportingDocx) return;
       await ensureLocalImagesLoaded(markdownText.value);
       await flushRenderNow();
       const previewEl = document.getElementById('preview-content');
       if (!previewEl) return;
+      exportingDocx = true;
       showToast('loading-lib', { persist: true });
-      let docxLib;
       try {
-        docxLib = await loadLazyLib('htmlDocx');
-      } catch (e) {
-        copySuccess.value = false;
-        copyTarget.value = '';
-        alert('Word 导出引擎加载失败: ' + e.message);
-        return;
-      }
-      const bodyHtml = await preparePublishHtml(true);
-      const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"></head>
+        const docxLib = await loadLazyLib('htmlDocx');
+        const bodyHtml = await preparePublishHtml(true);
+        const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"></head>
 <body style="font-family: -apple-system, sans-serif; line-height: 1.8; color: #333;">
 ${bodyHtml}
 </body></html>`;
-      const blob = docxLib.asBlob(html);
-      downloadBlob(blob, getExportFilename('docx'));
-      showToast('export-docx');
+        const blob = docxLib.asBlob(html);
+        downloadBlob(blob, getExportFilename('docx'));
+        showToast('export-docx');
+      } catch (e) {
+        if (copyTarget.value === 'loading-lib') {
+          copySuccess.value = false;
+          copyTarget.value = '';
+        }
+        alert('Word 导出失败: ' + ((e && e.message) || e));
+      } finally {
+        exportingDocx = false;
+      }
     }
 
     // ─── 3:4 小红书自动分页知识卡片工坊 ────────────────────
@@ -2114,12 +2305,18 @@ ${bodyHtml}
         const dataUrl = await renderXhsCardToDataUrl(card, h2c);
         if (!dataUrl || dataUrl === 'data:,') throw new Error('卡片渲染为空');
         const baseName = getExportFilename('png').replace(/\.png$/, '');
-        const link = document.createElement('a');
-        link.download = `${baseName}-card-${String(card.index).padStart(2, '0')}.png`;
-        link.href = dataUrl;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
+        const filename = `${baseName}-card-${String(card.index).padStart(2, '0')}.png`;
+        if (xhsHelper && typeof xhsHelper.dataUrlToUint8Array === 'function') {
+          const blob = new Blob([xhsHelper.dataUrlToUint8Array(dataUrl)], { type: 'image/png' });
+          downloadBlob(blob, filename);
+        } else {
+          const link = document.createElement('a');
+          link.download = filename;
+          link.href = dataUrl;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+        }
         xhsStatus.value = `已导出第 ${card.index} 张超清卡片 PNG`;
         showToast('export-xhs-one');
       } catch (e) {
@@ -2405,7 +2602,8 @@ ${bodyHtml}
       await pruneQueue.catch(() => {});
       if (docsInitPromise) await docsInitPromise.catch(() => {});
 
-      // 变更前拍下全量快照，异常时回滚，避免半残状态
+      // 变更前拍下全量快照，异常时回滚，避免半残状态（含旧版备份向 IndexedDB 迁移图片时的回滚）
+      const willMigrateLegacyMedia = !hasIdbSection && Boolean(mediaHelper) && typeof payload.data[IMAGE_STORE_KEY] === 'string';
       const prevLocal = [];
       let prevDocs = null;
       let prevMedia = null;
@@ -2419,7 +2617,7 @@ ${bodyHtml}
           }
         }
         if (hasDocsArray) prevDocs = await docsHelper.listDocs({ strict: true });
-        if (hasMediaArray) prevMedia = await mediaHelper.listLocalImages({ strict: true });
+        if (hasMediaArray || willMigrateLegacyMedia) prevMedia = await mediaHelper.listLocalImages({ strict: true });
       } catch (err) {
         isRestoringBackup = false;
         isImportingBackup = false;
@@ -2539,7 +2737,7 @@ ${bodyHtml}
         let rollbackErr = null;
         try {
           if (hasDocsArray && prevDocs !== null) await docsHelper.replaceAllDocs(prevDocs);
-          if (hasMediaArray && prevMedia !== null) await mediaHelper.replaceAllLocalImages(prevMedia);
+          if ((hasMediaArray || willMigrateLegacyMedia) && prevMedia !== null) await mediaHelper.replaceAllLocalImages(prevMedia);
           const curKeys = [];
           for (let i = 0; i < localStorage.length; i++) {
             const k = localStorage.key(i);
@@ -2648,7 +2846,23 @@ ${bodyHtml}
 
     async function syncToMultiPlatform() {
       const bridgeReady = await waitForWechatSyncBridge();
-      if (!bridgeReady || typeof window.syncPost !== 'function') {
+      if (!bridgeReady) {
+        return handleWechatSyncUnavailable();
+      }
+      if (typeof window.syncPost !== 'function') {
+        showToast('loading-lib', { persist: true });
+        try {
+          await loadWechatSyncUi();
+        } catch (err) {
+          console.warn('按需加载 WechatSync SDK 失败:', err);
+        } finally {
+          if (copyTarget.value === 'loading-lib') {
+            copySuccess.value = false;
+            copyTarget.value = '';
+          }
+        }
+      }
+      if (typeof window.syncPost !== 'function') {
         return handleWechatSyncUnavailable();
       }
 
@@ -2709,8 +2923,8 @@ ${bodyHtml}
         }
         publishStatus.value = safeDraftLink ? '微信公众号草稿已创建，正在打开草稿...' : '微信公众号草稿已创建，请在同步助手里查看草稿';
         if (safeDraftLink) {
-          const opened = window.open(safeDraftLink, '_blank', 'noopener,noreferrer');
-          if (!opened) publishStatus.value = `微信公众号草稿已创建（弹窗被拦截），请手动打开：${safeDraftLink}`;
+          const opened = openExternalBlankWindow(safeDraftLink);
+          if (opened === null) publishStatus.value = `微信公众号草稿已创建（弹窗被拦截），请手动打开：${safeDraftLink}`;
         }
         return;
       }
@@ -3140,19 +3354,33 @@ ${bodyHtml}
       return title && title !== 'MoPai 文章' ? `【${title}】\n${excerpt}${suffix}` : `${excerpt}${suffix}`;
     }
 
+    let publishStatusTimer = null;
+    function setPublishStatus(msg, autoClearMs = 0) {
+      clearTimeout(publishStatusTimer);
+      publishStatusTimer = null;
+      publishStatus.value = msg;
+      if (autoClearMs > 0) {
+        publishStatusTimer = setTimeout(() => {
+          publishStatusTimer = null;
+          publishStatus.value = '';
+        }, autoClearMs);
+      }
+    }
+
     function openExternalPlatformWindow(platform) {
       if (!isSafeHttpUrl(platform.url)) return;
-      const win = window.open(platform.url, '_blank', 'noopener,noreferrer');
-      if (!win) {
-        publishStatus.value = `浏览器拦截了 ${platform.name} 窗口，请手动打开：${platform.url}`;
+      const win = openExternalBlankWindow(platform.url);
+      if (win === null) {
+        setPublishStatus(`浏览器拦截了 ${platform.name} 窗口，请手动打开：${platform.url}`);
         showToast('popup-blocked');
       } else {
-        publishStatus.value = `${platform.name} 已打开，直接粘贴即可！`;
-        setTimeout(() => { publishStatus.value = ''; }, 3000);
+        setPublishStatus(`${platform.name} 已打开，直接粘贴即可！`, 3000);
       }
     }
 
     async function publishTo(platform) {
+      clearTimeout(publishStatusTimer);
+      publishStatusTimer = null;
       await ensureLocalImagesLoaded(markdownText.value);
       await flushRenderNow();
       const previewEl = document.getElementById('preview-content');
@@ -3197,21 +3425,39 @@ ${bodyHtml}
       publishStatus.value = copied
         ? `已复制到剪贴板，正在打开 ${platform.name}...`
         : `自动复制失败，请手动复制内容，正在打开 ${platform.name}...`;
-      setTimeout(() => openExternalPlatformWindow(platform), 350);
+      // 复制完成后立即打开（不额外 setTimeout 延迟），保留浏览器瞬态用户激活
+      openExternalPlatformWindow(platform);
     }
 
     // ─── AI 助手 ───────────────────────
     // 安全边界：模型只能输出结构化 JSON，经校验后调用下面白名单里已有的函数，永不 eval。
     // publishTo / syncToMultiPlatform / clearEditor / exportBackup 等不可逆或破坏性操作一律不进白名单。
+    function extractRiskTokens(text) {
+      const s = String(text || '');
+      const urls = new Set((s.match(/(?:https?:\/\/[^\s)>"']+|(?<![A-Za-z0-9:])\/\/[A-Za-z0-9.-]+[^\s)>"']*|(?:mailto|javascript|vbscript):[^\s)>"']*)/gi) || []).map((u) => u.toLowerCase()));
+      const imgCount = (s.match(/!\[/g) || []).length;
+      const htmlTags = new Set((s.match(/<[A-Za-z][A-Za-z0-9-]*/g) || []).map((t) => t.toLowerCase()));
+      const htmlCount = (s.match(/<[A-Za-z][A-Za-z0-9-]*/g) || []).length;
+      return { urls, imgCount, htmlTags, htmlCount };
+    }
+
     function checkAiEditSafety(doc, nextDoc, changedChars, label) {
       const maxLen = Math.max(doc.length * 4, 200000);
       if (nextDoc.length > maxLen) throw new Error('改写结果超出长度安全上限，已取消');
       const largeChange = changedChars > 1000 || (doc.length >= 200 && changedChars / doc.length > 0.25);
-      const introducesRisk = (
-        (/https?:\/\//i.test(nextDoc) && !/https?:\/\//i.test(doc)) ||
-        (/!\[/.test(nextDoc) && !/!\[/.test(doc)) ||
-        (/<[A-Za-z]/.test(nextDoc) && !/<[A-Za-z]/.test(doc))
-      );
+      const beforeRisk = extractRiskTokens(doc);
+      const afterRisk = extractRiskTokens(nextDoc);
+      let introducesRisk = afterRisk.imgCount > beforeRisk.imgCount || afterRisk.htmlCount > beforeRisk.htmlCount;
+      if (!introducesRisk) {
+        for (const u of afterRisk.urls) {
+          if (!beforeRisk.urls.has(u)) { introducesRisk = true; break; }
+        }
+      }
+      if (!introducesRisk) {
+        for (const tag of afterRisk.htmlTags) {
+          if (!beforeRisk.htmlTags.has(tag)) { introducesRisk = true; break; }
+        }
+      }
       if (largeChange || introducesRisk) {
         return {
           pending: {
@@ -3322,9 +3568,9 @@ ${bodyHtml}
         return { scope: 'style', theme: currentTheme.value, color: customColor.value, font: fontFamily.value, size: fontSize.value };
       }
       if (scope === 'text') {
-        return { scope: 'text', text: markdownText.value, docId: currentDocId.value || injectSessionId };
+        return { scope: 'text', text: markdownText.value, docId: currentDocId.value || injectSessionId, docReplaceToken };
       }
-      return { scope: 'all', theme: currentTheme.value, color: customColor.value, font: fontFamily.value, size: fontSize.value, text: markdownText.value, docId: currentDocId.value || injectSessionId };
+      return { scope: 'all', theme: currentTheme.value, color: customColor.value, font: fontFamily.value, size: fontSize.value, text: markdownText.value, docId: currentDocId.value || injectSessionId, docReplaceToken };
     }
     function aiRestore(s) {
       if (!s) return;
@@ -3413,7 +3659,8 @@ ${bodyHtml}
 
       // 对话只带最近几轮；正文以独立 user 数据块注入，与 system 指令隔离防提示注入
       const doc = markdownText.value;
-      const clipped = doc.length > 12000 ? doc.slice(0, 12000) + '\n…（正文过长，此处截断）' : doc;
+      const clippedRaw = doc.length > 12000 ? doc.slice(0, 12000) + '\n…（正文过长，此处截断）' : doc;
+      const clipped = clippedRaw.replace(/<\/document_data>/gi, '<\\/document_data>');
       const history = aiMessages.value
         .filter(m => (m.role === 'user' || m.role === 'assistant') && m.text)
         .slice(-9).map(m => ({ role: m.role, content: m.text }));
@@ -3515,9 +3762,15 @@ ${bodyHtml}
     function undoAiOp(op) {
       if (!op.before) return;
       const curId = currentDocId.value || injectSessionId;
-      if (op.before.scope !== 'style' && (op.before.docId || curId) && op.before.docId !== curId) {
-        alert('当前已切换到其他文稿，请切回原文稿后再撤销。');
-        return;
+      if (op.before.scope !== 'style') {
+        if ((op.before.docId || curId) && op.before.docId !== curId) {
+          alert('当前已切换到其他文稿，请切回原文稿后再撤销。');
+          return;
+        }
+        if (op.before.docReplaceToken !== undefined && op.before.docReplaceToken !== docReplaceToken) {
+          alert('原草稿已被清空、套用模板或重新载入，已取消撤销旧操作。');
+          return;
+        }
       }
       aiRestore(op.before);
       op.kind = 'undo';
@@ -3636,8 +3889,8 @@ ${bodyHtml}
       if (!plain) return;
       const copied = await copyTextSafe(plain);
       showToast(copied ? 'zhuque-copied' : 'copy-fail');
-      const win = window.open('https://matrix.tencent.com/ai-detect/', '_blank', 'noopener,noreferrer');
-      if (!win && copied) showToast('popup-blocked');
+      const win = openExternalBlankWindow('https://matrix.tencent.com/ai-detect/');
+      if (win === null && copied) showToast('popup-blocked');
     }
 
     // ─── 多文档草稿箱（IndexedDB） ──────────────
@@ -3668,6 +3921,13 @@ ${bodyHtml}
         lsSet(DRAFT_META_KEY, JSON.stringify({ docId: doc.id, updatedAt: doc.updatedAt || Date.now(), dirty: false }));
       } else {
         const existing = docsList.value.find((d) => d.id === currentDocId.value);
+        // 若内容与主题均未变化，则不重刷 IndexedDB，避免打开草稿箱/切稿/备份静默篡改 updatedAt
+        if (existing && existing.content === markdownText.value && (existing.theme || 'default') === currentTheme.value) {
+          if (lsGet('md-converter-active-doc-id') === currentDocId.value) {
+            lsSet(DRAFT_META_KEY, JSON.stringify({ docId: currentDocId.value, updatedAt: existing.updatedAt || Date.now(), dirty: false }));
+          }
+          return;
+        }
         const now = Date.now();
         saved = await docsHelper.saveDoc({
           id: currentDocId.value,
@@ -3724,6 +3984,7 @@ ${bodyHtml}
           }
           if (match.theme && hasOwn(themes, match.theme) && match.theme !== currentTheme.value) {
             currentTheme.value = match.theme;
+            lsSet('md-converter-theme', match.theme);
           }
           lsSet(DRAFT_META_KEY, JSON.stringify({ docId: match.id, updatedAt: match.updatedAt || Date.now(), dirty: false }));
           docsList.value = existing;
@@ -3749,6 +4010,7 @@ ${bodyHtml}
         try { await persistActiveDocCore(); } catch (err) {
           console.warn('打开草稿箱前保存当前文稿失败:', err);
         }
+        try { await refreshDocsList(); } catch {}
       });
       showDocsModal.value = true;
     }
@@ -4227,6 +4489,8 @@ ${bodyHtml}
       if (markdownText.value.trim() && markdownText.value !== sampleMarkdown) {
         if (!confirm('当前编辑器有内容，使用模板将覆盖。确认继续？')) return;
       }
+      docSessionToken++;
+      docReplaceToken++;
       breakUndoCoalesce();
       resetSelectionState();
       markdownText.value = tpl.content;
@@ -4382,6 +4646,7 @@ ${bodyHtml}
       clearTimeout(toastTimer);
       clearTimeout(themePreviewTimer.value);
       clearTimeout(xhsAuthorTimer);
+      clearTimeout(publishStatusTimer);
       if (scrollTimer) cancelAnimationFrame(scrollTimer);
       if (scrollAnimId) cancelAnimationFrame(scrollAnimId);
       aiAborter?.abort();
@@ -4432,7 +4697,7 @@ ${bodyHtml}
     });
 
     watch(markdownText, () => {
-      if (injectParam || !docsHelper || isRestoringBackup) return;
+      if (injectParam || !docsHelper || isRestoringBackup || suppressDirtyDepth > 0) return;
       clearTimeout(docsSaveTimer);
       docsSaveTimer = setTimeout(() => { persistActiveDocNow().catch(() => {}); }, 450);
     });

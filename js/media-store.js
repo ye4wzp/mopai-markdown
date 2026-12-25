@@ -434,6 +434,7 @@
         tx.onerror = () => reject(tx.error || new Error('写入本地图库失败'));
         tx.onabort = () => reject(tx.error || new Error('写入本地图库事务中止'));
       } catch (err) {
+        if (err && err.name === 'InvalidStateError') dbPromise = null;
         reject(err);
       }
     });

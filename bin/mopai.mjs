@@ -52,6 +52,8 @@ Render options:
 WeChat Draft options (reads WECHAT_APP_ID & WECHAT_APP_SECRET from env):
   --theme <id>        Theme key (default: frontmatter or default)
   --color <#RRGGBB>   Override primary accent color
+  --font <family>     sans | serif | mono (default: sans)
+  --size <px>         14 | 15 | 16 | 17 | 18 (default: 16)
   --title <text>      Override draft title
   --author <text>     Article author (<=16 chars)
   --digest <text>     Article digest/summary (<=120 chars)
@@ -59,6 +61,7 @@ WeChat Draft options (reads WECHAT_APP_ID & WECHAT_APP_SECRET from env):
   --source-url <url>  Original article URL (阅读原文)
   --auto-cover        Auto-generate a themed PNG cover if no image exists
   --simple            Use simplified inline HTML for compatibility
+  --no-footnote       Keep hyperlinks instead of WeChat footnotes
   --no-mac            Disable Mac code block header
   --comment           Enable comments (need_open_comment=1)
   --fans-only         Only followers can comment
@@ -66,12 +69,20 @@ WeChat Draft options (reads WECHAT_APP_ID & WECHAT_APP_SECRET from env):
   --json              Output structured JSON`);
 }
 
+const KNOWN_CLI_FLAGS = new Set([
+  '--theme', '--color', '--font', '--size', '--no-footnote', '--no-mac',
+  '--simple', '--full', '--keep-frontmatter', '-o', '--out', '--title',
+  '--author', '--digest', '--cover', '--source-url', '--auto-cover',
+  '--comment', '--fans-only', '--dry-run', '--json', '--port',
+  '--app-id', '--app-secret', '-h', '--help', '-v', '--version',
+]);
+
 function getOpt(list, names, fallback = null) {
   for (let i = 0; i < list.length; i++) {
     const token = list[i];
     if (token === '--') break;
     if (names.includes(token)) {
-      if (i + 1 >= list.length || (list[i + 1].startsWith('-') && list[i + 1] !== '-')) {
+      if (i + 1 >= list.length || KNOWN_CLI_FLAGS.has(list[i + 1])) {
         throw new Error(`Option ${token} requires a value`);
       }
       return list[i + 1];
@@ -140,7 +151,7 @@ try {
     }
   } else if (cmd === 'outline') {
     const rest = args.slice(1);
-    const file = rest.find((a) => !a.startsWith('-'));
+    const file = findPositional(rest, new Set());
     if (!file) {
       console.error('Error: missing input Markdown file');
       process.exit(2);

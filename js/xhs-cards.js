@@ -517,7 +517,13 @@
     let offset = 0;
 
     for (const entry of entries) {
-      const safeName = String(entry.name || 'file.bin').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\.\.(\/|$)/g, '') || 'file.bin';
+      const safeName = String(entry.name || 'file.bin')
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .map((seg) => seg.trim())
+        .filter((seg) => seg && !/^\.+$/.test(seg))
+        .join('/') || 'file.bin';
       const nameBytes = encoder.encode(safeName);
       const data = entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes);
       const crc = crc32(data);

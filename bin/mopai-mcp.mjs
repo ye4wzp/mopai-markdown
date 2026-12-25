@@ -3,7 +3,7 @@
 // MoPai 墨排 — Zero-dependency MCP Server (stdio JSON-RPC 2.0)
 // Tools: list_themes, render_markdown, format_file, extract_outline, publish_wechat_draft
 // ============================================
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractOutline, listThemes, renderMarkdown, stripFrontmatter } from '../lib/renderer.mjs';
@@ -20,6 +20,7 @@ const MAX_HEADER_BYTES = 8192;
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const ALLOWED_INPUT_EXTS = new Set(['.md', '.markdown', '.txt']);
 const ALLOWED_OUTPUT_EXTS = new Set(['.html', '.htm', '.md', '.markdown']);
+const ALLOWED_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
 const ALLOWED_FONTS = new Set(['sans', 'serif', 'mono']);
 const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26']);
 
@@ -54,24 +55,56 @@ function resolveAllowedReadPath(rawPath, { allowedExts = ALLOWED_INPUT_EXTS } = 
   return fileReal;
 }
 
+function lstatIfPresent(p) {
+  try { return lstatSync(p); } catch { return null; }
+}
+
+function assertNotSymlinkChain(absTarget, stopAtReal) {
+  let cursor = absTarget;
+  while (true) {
+    const lst = lstatIfPresent(cursor);
+    if (lst && lst.isSymbolicLink()) {
+      throw new Error('Access denied: refusing to write through symlink');
+    }
+    if (cursor === stopAtReal) break;
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+}
+
 function resolveAllowedWritePath(rawPath, { overwrite = false, allowedExts = ALLOWED_OUTPUT_EXTS } = {}) {
   if (!rawPath || typeof rawPath !== 'string') throw new Error('outputPath is required');
   const roots = getAllowedRoots();
+  if (!roots.length) throw new Error('No accessible allowed workspace roots');
   const abs = resolve(rawPath);
   if (allowedExts && !allowedExts.has(extname(abs).toLowerCase())) {
     throw new Error(`Unsupported output file extension: ${extname(abs) || '(none)'}`);
   }
-  // 向上查找首个已存在的祖先目录并做 realpathSync 校验，防符号链接逃逸
+  // 先用 lstatSync 拦截目标自身（含悬空软链接，existsSync 会返回 false）
+  const targetLstat = lstatIfPresent(abs);
+  if (targetLstat) {
+    if (targetLstat.isSymbolicLink()) {
+      throw new Error('Access denied: refusing to write through symlink');
+    }
+    if (!overwrite) throw new Error('Refusing to overwrite existing file without overwrite: true');
+  }
+  // 向上查找首个已存在的祖先目录并做 realpathSync 校验，同时检查路径链上不能存在软链接
   let cursor = dirname(abs);
-  while (!existsSync(cursor)) {
+  while (!lstatIfPresent(cursor)) {
     const parent = dirname(cursor);
     if (parent === cursor) break;
     cursor = parent;
+  }
+  const ancestorLstat = lstatIfPresent(cursor);
+  if (!ancestorLstat || ancestorLstat.isSymbolicLink()) {
+    throw new Error('Access denied: outputPath parent directory is a symlink or inaccessible');
   }
   const ancestorReal = realpathSync(cursor);
   if (!isWithinRoot(ancestorReal, roots)) {
     throw new Error('Access denied: outputPath is outside allowed workspace roots');
   }
+  assertNotSymlinkChain(abs, ancestorReal);
   if (existsSync(abs)) {
     const targetReal = realpathSync(abs);
     if (!isWithinRoot(targetReal, roots)) throw new Error('Access denied: outputPath symlink escapes workspace');
@@ -236,15 +269,37 @@ async function handleToolCall(name, args = {}) {
       if (!cleanSlug || !/[a-zA-Z0-9]/.test(cleanSlug)) {
         throw new Error('stageSlug must contain at least one alphanumeric character');
       }
+      const roots = getAllowedRoots();
       const assetsBase = resolve(projectRoot, 'article-assets');
+      const projectReal = realpathSync(projectRoot);
+      if (!isWithinRoot(projectReal, roots) && !roots.some((r) => assetsBase === r || assetsBase.startsWith(r + sep))) {
+        throw new Error('Access denied: stageSlug target article-assets is outside MOPAI_ALLOWED_ROOTS');
+      }
+      const assetsLstat = lstatIfPresent(assetsBase);
+      if (assetsLstat && assetsLstat.isSymbolicLink()) {
+        throw new Error('Access denied: article-assets cannot be a symlink');
+      }
       mkdirSync(assetsBase, { recursive: true });
       const assetsReal = realpathSync(assetsBase);
       const stageDir = resolve(assetsReal, cleanSlug);
+      const stageDirLstat = lstatIfPresent(stageDir);
+      if (stageDirLstat && stageDirLstat.isSymbolicLink()) {
+        throw new Error('Access denied: stageSlug directory cannot be a symlink');
+      }
       if (existsSync(stageDir) && !realpathSync(stageDir).startsWith(assetsReal + sep)) {
         throw new Error('Access denied: stageSlug resolves outside article-assets');
       }
       mkdirSync(stageDir, { recursive: true });
       const stagePath = resolve(stageDir, 'article.md');
+      const stagePathLstat = lstatIfPresent(stagePath);
+      if (stagePathLstat) {
+        if (stagePathLstat.isSymbolicLink()) {
+          throw new Error('Access denied: refusing to write staged file through symlink');
+        }
+        if (!args.overwrite) {
+          throw new Error('Refusing to overwrite existing staged article.md without overwrite: true');
+        }
+      }
       if (existsSync(stagePath) && !realpathSync(stagePath).startsWith(assetsReal + sep)) {
         throw new Error('Access denied: staged file symlink escapes article-assets');
       }
@@ -273,9 +328,22 @@ async function handleToolCall(name, args = {}) {
       throw new Error('markdown must be a string');
     }
     const safeInputPath = args.inputPath ? resolveAllowedReadPath(args.inputPath) : undefined;
+    const baseDir = safeInputPath ? dirname(safeInputPath) : null;
+    let safeCover = args.cover;
+    let coverBaseDir = baseDir;
+    if (typeof args.cover === 'string' && args.cover.trim()) {
+      const trimmedCover = args.cover.trim();
+      if (!/^https?:\/\//i.test(trimmedCover) && !trimmedCover.startsWith('data:image/')) {
+        const candidateCover = safeInputPath ? resolve(dirname(safeInputPath), trimmedCover) : resolve(trimmedCover);
+        safeCover = resolveAllowedReadPath(candidateCover, { allowedExts: ALLOWED_IMAGE_EXTS });
+        coverBaseDir = dirname(safeCover);
+      }
+    }
     const result = await publishWechatDraft({
       markdown: args.markdown,
       inputPath: safeInputPath,
+      baseDir,
+      coverBaseDir,
       theme: args.theme,
       color: args.color,
       fontFamily: args.fontFamily,
@@ -283,7 +351,7 @@ async function handleToolCall(name, args = {}) {
       title: args.title,
       author: args.author,
       digest: args.digest,
-      cover: args.cover,
+      cover: safeCover,
       contentSourceUrl: args.contentSourceUrl,
       autoCover: Boolean(args.autoCover),
       simple: Boolean(args.simple),
